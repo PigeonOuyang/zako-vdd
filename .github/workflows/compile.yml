@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag override; empty uses the latest upstream release tag reachable from HEAD'
+        description: 'Optional release tag override; empty uses the latest upstream release tag reachable from HEAD with -spaceos suffix'
         required: false
         default: ''
       publish_release:
@@ -55,6 +55,9 @@ jobs:
           if [ -z "$tag" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             git fetch --force --no-tags https://github.com/qiin2333/zako-vdd.git 'refs/tags/*:refs/tags/*' >/dev/null 2>&1 || true
             tag=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+){1,3}$' | head -n 1 || true)
+          fi
+          if [ -n "$tag" ] && [[ "$tag" != *-spaceos ]]; then
+            tag="${tag}-spaceos"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "resolved release tag: ${tag:-<none>}"
@@ -355,30 +358,32 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error title=Release::Invalid release_tag '$TAG' (expected e.g. v0.18.4)"
+            echo "::error title=Release::Invalid release_tag '$TAG' (expected e.g. v0.18.5-spaceos)"
             exit 1
           fi
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "::error title=Release::$TAG already exists"
             exit 1
           fi
+          UPSTREAM_TAG="${TAG%-spaceos}"
           notes="$RUNNER_TEMP/release-notes.md"
           {
             echo "## ZakoVDD ${TAG}"
             echo
-            echo "基于上游 ZakoVDD \`${TAG}\` 的驱动发行包，新增通用独立虚拟显示器控制能力。本次修改面向通用虚拟显示能力，版本号继续跟随上游，不追加额外后缀。"
+            echo "基于上游 ZakoVDD \`${UPSTREAM_TAG}\` 的驱动发行包，新增通用独立虚拟显示器控制能力。为与上游未修改的 \`${UPSTREAM_TAG}\` 版本区分，本次发布版本号追加 \`-spaceos\` 后缀。"
             echo
             echo "### 本版本新增"
-            echo "- 新增 \`IOCTL_VDD_DISPLAY_CONTROL\` 独立虚拟屏控制接口（QUERY/CREATE/CONFIGURE/DELETE），与 Sunshine 上游 Zako HDR 通道隔离。"
+            echo "- 新增 \`IOCTL_VDD_DISPLAY_CONTROL\`（0x806）独立虚拟屏控制接口（QUERY/CREATE/CONFIGURE/DELETE），与 Sunshine 上游 Zako HDR 通道隔离。"
             echo "- 支持按 GUID 标识的独立虚拟显示器、独立名称、按 EDID 隔离的模式列表、唯一序列号与物理尺寸。"
             echo "- 支持独立显示器按需创建、重配、销毁与重启恢复；可作为通用能力供独立虚拟屏/多显示器方案使用。"
             echo "- 当前 SpaceOS Stage（5400x3600@90Hz）虚拟屏使用该接口创建和管理独立显示器。"
+            echo "- 合入上游 \`${UPSTREAM_TAG}\` 的交换链会话隔离、空闲重启保护与帧导出安全修复。"
             echo "- 保留上游 Zako HDR / Sunshine 官方 VDD 功能，独占 index 0 的拓扑、模式与 HDR 逻辑不受影响。"
             echo
             echo "### 兼容性"
             echo "- 可配合 Foundation Sunshine SpaceOS PC 端及客户端 \`feature/spaceos-window-streaming\` 单窗口串流版使用。"
             echo "- 客户端原版 \`spaceos\` 分支可直接使用上游 ZakoVDD 驱动，无需安装本发布包。"
-            echo "- 本驱动发布包的版本戳映射为 \`100.${TAG#v}\`。"
+            echo "- 本驱动发布包的版本戳映射为 \`100.${UPSTREAM_TAG#v}\`。"
             echo
             echo "- 提交：\`${COMMIT}\`"
             echo "- 产物：\`zakovdd.zip\`（含 ZakoVDD 驱动安装文件与 Vulkan HDR 工具）及 \`SHA256SUMS.txt\`"
@@ -394,14 +399,14 @@ jobs:
             echo
             echo "> 未配置 SIGNING_CERT_PFX 时为 CI 测试签名；正式分发前请配置签名 Secrets。"
           } > "$notes"
-          if upstream_body=$(gh api "repos/qiin2333/zako-vdd/releases/tags/${TAG}" --jq '.body' 2>/dev/null) && [ -n "$upstream_body" ]; then
+          if upstream_body=$(gh api "repos/qiin2333/zako-vdd/releases/tags/${UPSTREAM_TAG}" --jq '.body' 2>/dev/null) && [ -n "$upstream_body" ]; then
             {
               echo
               echo "---"
               echo
-              echo "## 上游更新说明（ZakoVDD ${TAG}）"
+              echo "## 上游更新说明（ZakoVDD ${UPSTREAM_TAG}）"
               echo
-              echo "来源：[qiin2333/zako-vdd ${TAG}](https://github.com/qiin2333/zako-vdd/releases/tag/${TAG})"
+              echo "来源：[qiin2333/zako-vdd ${UPSTREAM_TAG}](https://github.com/qiin2333/zako-vdd/releases/tag/${UPSTREAM_TAG})"
               echo
               printf '%s\n' "$upstream_body"
             } >> "$notes"
