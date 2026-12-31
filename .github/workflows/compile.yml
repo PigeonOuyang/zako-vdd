@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag for version stamping (only publish when confirm is enabled and tag is set)'
+        description: 'Optional release tag override; empty uses the latest upstream release tag reachable from HEAD'
         required: false
-        default: 'v0.18.4'
+        default: ''
       publish_release:
         description: 'Confirm: create and publish a GitHub Release for release_tag'
         required: false
@@ -33,6 +33,8 @@ on:
 jobs:
   build:
     runs-on: windows-2022
+    outputs:
+      release_tag: ${{ steps.release_tag.outputs.tag }}
     strategy:
       matrix:
         configuration: [Release]
@@ -42,6 +44,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: release_tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            git fetch --force --no-tags https://github.com/qiin2333/zako-vdd.git 'refs/tags/*:refs/tags/*' >/dev/null 2>&1 || true
+            tag=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+(\.[0-9]+){1,3}$' | head -n 1 || true)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "resolved release tag: ${tag:-<none>}"
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -166,8 +182,8 @@ jobs:
           # to parse/display the installed driver version correctly.
           $ref = "${{ github.ref }}"
           $tagVersion = $null
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}" -ne "") {
-            $requestedTag = "${{ inputs.release_tag }}".Trim()
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ steps.release_tag.outputs.tag }}" -ne "") {
+            $requestedTag = "${{ steps.release_tag.outputs.tag }}".Trim()
             if ($requestedTag -match '^v(.+)$') {
               $tagVersion = $Matches[1]
             } else {
@@ -295,7 +311,7 @@ jobs:
   release:
     name: Publish Release
     needs: build
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.release_tag != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && needs.build.outputs.release_tag != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -332,7 +348,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ needs.build.outputs.release_tag }}
           PRERELEASE: ${{ inputs.prerelease }}
           COMMIT: ${{ github.sha }}
           REPO: ${{ github.repository }}
@@ -350,7 +366,7 @@ jobs:
           {
             echo "## ZakoVDD ${TAG}"
             echo
-            echo "基于上游 ZakoVDD \`v0.18.4\` 的驱动发行包，新增通用独立虚拟显示器控制能力。本次修改面向通用虚拟显示能力，版本号继续跟随上游，不追加额外后缀。"
+            echo "基于上游 ZakoVDD \`${TAG}\` 的驱动发行包，新增通用独立虚拟显示器控制能力。本次修改面向通用虚拟显示能力，版本号继续跟随上游，不追加额外后缀。"
             echo
             echo "### 本版本新增"
             echo "- 新增 \`IOCTL_VDD_DISPLAY_CONTROL\` 独立虚拟屏控制接口（QUERY/CREATE/CONFIGURE/DELETE），与 Sunshine 上游 Zako HDR 通道隔离。"
@@ -362,7 +378,7 @@ jobs:
             echo "### 兼容性"
             echo "- 可配合 Foundation Sunshine SpaceOS PC 端及客户端 \`feature/spaceos-window-streaming\` 单窗口串流版使用。"
             echo "- 客户端原版 \`spaceos\` 分支可直接使用上游 ZakoVDD 驱动，无需安装本发布包。"
-            echo "- 本驱动发布包的版本戳映射为 \`100.<tag 中的数字版本>\`（v0.18.4 对应 100.0.18.4）。"
+            echo "- 本驱动发布包的版本戳映射为 \`100.${TAG#v}\`。"
             echo
             echo "- 提交：\`${COMMIT}\`"
             echo "- 产物：\`zakovdd.zip\`（含 ZakoVDD 驱动安装文件与 Vulkan HDR 工具）及 \`SHA256SUMS.txt\`"
@@ -378,6 +394,18 @@ jobs:
             echo
             echo "> 未配置 SIGNING_CERT_PFX 时为 CI 测试签名；正式分发前请配置签名 Secrets。"
           } > "$notes"
+          if upstream_body=$(gh api "repos/qiin2333/zako-vdd/releases/tags/${TAG}" --jq '.body' 2>/dev/null) && [ -n "$upstream_body" ]; then
+            {
+              echo
+              echo "---"
+              echo
+              echo "## 上游更新说明（ZakoVDD ${TAG}）"
+              echo
+              echo "来源：[qiin2333/zako-vdd ${TAG}](https://github.com/qiin2333/zako-vdd/releases/tag/${TAG})"
+              echo
+              printf '%s\n' "$upstream_body"
+            } >> "$notes"
+          fi
           args=(release create "$TAG" zakovdd.zip SHA256SUMS.txt --repo "$REPO" --target "$COMMIT"
             --title "ZakoVDD ${TAG}" --notes-file "$notes")
           if [ "$PRERELEASE" = "true" ] || [[ "$TAG" =~ -(rc|beta|alpha)([.-]|$) ]]; then

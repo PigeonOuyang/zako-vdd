@@ -1,0 +1,72 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    # UTC 21:53，约北京时间次日 05:53；错开整点。
+    - cron: '53 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 无冲突同步上游分支
+    if: github.repository == 'PigeonOuyang/zako-vdd'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出 Fork 历史
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 合入上游 main（仅无冲突时推送）
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/qiin2333/zako-vdd.git
+          git fetch --no-tags upstream \
+            refs/heads/main:refs/remotes/upstream/main
+          git fetch --no-tags origin \
+            refs/heads/main:refs/remotes/origin/main \
+            refs/heads/feature/spaceos-stage:refs/remotes/origin/feature/spaceos-stage
+          upstream=$(git rev-parse refs/remotes/upstream/main)
+          summary="$RUNNER_TEMP/upstream-sync-summary.md"
+          {
+            echo "### 上游同步结果"
+            echo
+          } > "$summary"
+
+          failed=0
+          for branch in main feature/spaceos-stage; do
+            git checkout -B "$branch" "refs/remotes/origin/$branch" >/dev/null 2>&1
+            if git merge-base --is-ancestor "$upstream" HEAD; then
+              echo "- \`$branch\`：已包含上游 \`${upstream:0:8}\`，无需同步" >> "$summary"
+              continue
+            fi
+            if git merge --no-edit "$upstream" >/dev/null 2>&1; then
+              git push origin "HEAD:refs/heads/$branch"
+              echo "- \`$branch\`：无冲突合入上游 \`${upstream:0:8}\` → \`$(git rev-parse --short HEAD)\`" >> "$summary"
+            else
+              git merge --abort >/dev/null 2>&1 || true
+              echo "::warning title=Upstream sync::\`$branch\` 合并上游 \`${upstream:0:8}\` 存在冲突，已中止且未推送"
+              echo "- \`$branch\`：与上游 \`${upstream:0:8}\` 存在冲突，已中止且未推送" >> "$summary"
+              failed=1
+            fi
+          done
+
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::error title=Upstream sync::部分分支合并冲突，请手动处理后再次同步。"
+            exit 1
+          fi
