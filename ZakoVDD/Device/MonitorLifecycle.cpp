@@ -465,6 +465,290 @@ bool IndirectDeviceContext::DestroyAllMonitors()
 	return allDestroyed;
 }
 
+IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors()
+{
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+
+	vector<unsigned int> monitorIndices;
+	monitorIndices.reserve(m_MonitorCreationParams.size());
+	for (const auto &pair : m_MonitorCreationParams)
+	{
+		monitorIndices.push_back(pair.first);
+	}
+
+	vector<unsigned int> missingIndependent;
+	for (const auto &pair : m_IndependentDisplays)
+	{
+		if (m_Monitors.count(pair.first) == 0 && m_MonitorCreationParams.count(pair.first) == 0)
+		{
+			missingIndependent.push_back(pair.first);
+		}
+	}
+
+	MonitorRecreationResult result = {monitorIndices.size() + missingIndependent.size(), 0};
+	for (unsigned int index : monitorIndices)
+	{
+		if (RecreateMonitor(index))
+		{
+			++result.recreated;
+		}
+	}
+	for (unsigned int index : missingIndependent)
+	{
+		if (CreateMonitor(index))
+		{
+			++result.recreated;
+		}
+	}
+
+	VDD_LOG_INFO_STREAM("RecreateAllMonitors: re-enumerated " << result.recreated << "/"
+	                    << result.expected << " monitor(s)");
+	return result;
+}
+
+bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
+{
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+
+	auto paramsIt = m_MonitorCreationParams.find(index);
+	if (paramsIt == m_MonitorCreationParams.end())
+	{
+		VDD_LOG_ERROR_STREAM("RecreateMonitor: creation parameters missing for monitor index=" << index);
+		return false;
+	}
+
+	const MonitorCreationParams params = paramsIt->second;
+	const bool isIndependent = IsIndependentIndexLocked(index);
+	VDD_LOG_INFO_STREAM("RecreateMonitor: re-enumerating monitor index=" << index
+	                    << " so Windows reparses its monitor description");
+
+	if (!DestroyMonitor(index))
+	{
+		if (!isIndependent)
+		{
+			m_PendingMonitorModeRecreation.insert(index);
+		}
+		VDD_LOG_ERROR_STREAM("RecreateMonitor: departure failed for monitor index=" << index);
+		return false;
+	}
+	// DestroyMonitor clears creation and retry state. Preserve both until
+	// CreateMonitor successfully reports arrival, including exceptional exits.
+	m_MonitorCreationParams[index] = params;
+	if (!isIndependent)
+	{
+		// Independent displays never join the Sunshine upstream VDD SETMODES retry set.
+		m_PendingMonitorModeRecreation.insert(index);
+	}
+	Sleep(100);
+
+	const GUID *pClientGuid = params.hasClientGuid ? &params.clientGuid : nullptr;
+	CreateMonitor(index,
+	              pClientGuid,
+	              params.maxNits,
+	              params.minNits,
+	              params.maxFALL,
+	              params.widthCm,
+	              params.heightCm);
+
+	const bool recreated = m_Monitors.count(index) > 0;
+	if (!recreated)
+	{
+		VDD_LOG_ERROR_STREAM("RecreateMonitor: failed to re-enumerate monitor index=" << index);
+	}
+	return recreated;
+}
+
+bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int index, const vector<tuple<int, int, int, int>> &modes)
+{
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+
+	if (IsIndependentIndexLocked(index))
+	{
+		// Independent displays own their mode list; Sunshine upstream VDD mode refreshes skip them.
+		return false;
+	}
+
+	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
+	{
+		return false;
+	}
+
+	auto monIt = m_Monitors.find(index);
+	auto descIt = m_MonitorDescriptionModes.find(index);
+	if (monIt == m_Monitors.end() || monIt->second.handle == nullptr ||
+	    descIt == m_MonitorDescriptionModes.end() || descIt->second.empty() || modes.empty())
+	{
+		return false;
+	}
+
+	// Windows only offers modes that are also in the monitor description it
+	// parsed on arrival, and that parse fixed the preferred mode (index 0).
+	// If both still hold, a target-mode update is enough and the monitor does
+	// not have to depart and arrive again.
+	const auto &description = descIt->second;
+	if (description.front() != modes.front())
+	{
+		return false;
+	}
+	for (const auto &mode : modes)
+	{
+		if (std::find(description.begin(), description.end(), mode) == description.end())
+		{
+			return false;
+		}
+	}
+
+	vector<IDDCX_TARGET_MODE2> targetModes(modes.size());
+	for (size_t i = 0; i < modes.size(); ++i)
+	{
+		CreateTargetMode2(targetModes[i],
+			static_cast<UINT>(get<0>(modes[i])),
+			static_cast<UINT>(get<1>(modes[i])),
+			static_cast<UINT>(get<2>(modes[i])),
+			static_cast<UINT>(get<3>(modes[i])));
+	}
+
+	IDARG_IN_UPDATEMODES2 inArgs = {};
+	inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+	inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
+	inArgs.pTargetModes = targetModes.data();
+
+	NTSTATUS status = IddCxMonitorUpdateModes2(monIt->second.handle, &inArgs);
+	if (!NT_SUCCESS(status))
+	{
+		VDD_LOG_WARNING_STREAM("RefreshMonitorModes: in-place target-mode update failed for monitor index=" << index
+		                       << " status=0x" << hex << status << dec << "; re-creating the monitor instead");
+		return false;
+	}
+
+	VDD_LOG_INFO_STREAM("RefreshMonitorModes: monitor index=" << index << " already describes all " << modes.size()
+	                    << " modes; updated target modes without re-creation");
+	return true;
+}
+
+int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions)
+{
+	vector<tuple<int, int, int, int>> localModes;
+	{
+		lock_guard<mutex> dataLock(g_DataMutex);
+		localModes = monitorModes;
+	}
+
+	if (localModes.empty())
+	{
+		VDD_LOG_WARNING("RefreshMonitorModes: monitorModes is empty, refusing to push");
+		return 0;
+	}
+
+	int refreshed = 0;
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	if (refreshMonitorDescription || !m_PendingMonitorModeRecreation.empty())
+	{
+		vector<unsigned int> monitorIndices;
+		if (refreshMonitorDescription)
+		{
+			monitorIndices.reserve(m_MonitorCreationParams.size());
+			for (const auto &pair : m_MonitorCreationParams)
+			{
+				// Independent displays own their mode list; Sunshine upstream VDD SETMODES /
+				// REFRESHMODES never touch them.
+				if (!IsIndependentIndexLocked(pair.first))
+				{
+					monitorIndices.push_back(pair.first);
+				}
+			}
+		}
+		else
+		{
+			for (unsigned int index : m_PendingMonitorModeRecreation)
+			{
+				if (!IsIndependentIndexLocked(index))
+				{
+					monitorIndices.push_back(index);
+				}
+			}
+		}
+
+		// Updating target modes cannot add a mode that is absent from the
+		// monitor-description list cached by Windows. Callers request this
+		// path only when that description must be republished, unless they
+		// allow reuse of a live description that already covers every mode.
+		int updatedInPlace = 0;
+		for (unsigned int index : monitorIndices)
+		{
+			// Departure failures can leave an arrived monitor with its workers
+			// stopped. Finish recreating it instead of accepting an in-place update.
+			if (reuseLiveDescriptions && m_PendingMonitorModeRecreation.count(index) == 0 &&
+			    UpdateTargetModesWithinDescription(index, localModes))
+			{
+				++refreshed;
+				++updatedInPlace;
+				continue;
+			}
+			if (RecreateMonitor(index))
+			{
+				++refreshed;
+			}
+		}
+
+		VDD_LOG_INFO_STREAM("RefreshMonitorModes: published " << localModes.size() << " modes to " << refreshed << "/"
+		                    << monitorIndices.size() << " monitor(s); " << (refreshed - updatedInPlace)
+		                    << " re-enumerated, " << updatedInPlace << " updated in place");
+		return refreshed;
+	}
+
+	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
+	{
+		VDD_LOG_WARNING("RefreshMonitorModes: IddCxMonitorUpdateModes2 not available on this OS");
+		return -1;
+	}
+
+	vector<IDDCX_TARGET_MODE2> targetModes(localModes.size());
+	for (size_t i = 0; i < localModes.size(); ++i)
+	{
+		CreateTargetMode2(targetModes[i],
+			static_cast<UINT>(get<0>(localModes[i])),
+			static_cast<UINT>(get<1>(localModes[i])),
+			static_cast<UINT>(get<2>(localModes[i])),
+			static_cast<UINT>(get<3>(localModes[i])));
+	}
+
+	unsigned int sunshineVddMonitorCount = 0;
+	for (const auto &pair : m_Monitors)
+	{
+		if (pair.second.handle == nullptr || IsIndependentIndexLocked(pair.first))
+		{
+			// Independent displays own their mode list and are skipped by the
+			// Sunshine upstream VDD in-place target mode update.
+			continue;
+		}
+		++sunshineVddMonitorCount;
+
+		IDARG_IN_UPDATEMODES2 inArgs = {};
+		inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
+		inArgs.pTargetModes = targetModes.data();
+
+		NTSTATUS status = IddCxMonitorUpdateModes2(pair.second.handle, &inArgs);
+		if (NT_SUCCESS(status))
+		{
+			++refreshed;
+			VDD_LOG_DEBUG_STREAM("RefreshMonitorModes: monitor index=" << pair.first
+			                     << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
+		}
+		else
+		{
+			m_PendingMonitorModeRecreation.insert(pair.first);
+			VDD_LOG_WARNING_STREAM("RefreshMonitorModes: monitor index=" << pair.first
+			                       << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
+		}
+	}
+
+	VDD_LOG_INFO_STREAM("RefreshMonitorModes: updated target modes for " << refreshed << "/"
+	                    << sunshineVddMonitorCount << " Sunshine upstream VDD monitor(s) with " << targetModes.size() << " modes");
+	return refreshed;
+}
+
 bool IndirectDeviceContext::IsIndependentIndexLocked(unsigned int index) const
 {
 	return m_IndependentDisplays.find(index) != m_IndependentDisplays.end();
@@ -780,288 +1064,4 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 	default:
 		return STATUS_INVALID_PARAMETER;
 	}
-}
-
-IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors()
-{
-	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
-
-	vector<unsigned int> monitorIndices;
-	monitorIndices.reserve(m_MonitorCreationParams.size());
-	for (const auto &pair : m_MonitorCreationParams)
-	{
-		monitorIndices.push_back(pair.first);
-	}
-
-	vector<unsigned int> missingIndependent;
-	for (const auto &pair : m_IndependentDisplays)
-	{
-		if (m_Monitors.count(pair.first) == 0 && m_MonitorCreationParams.count(pair.first) == 0)
-		{
-			missingIndependent.push_back(pair.first);
-		}
-	}
-
-	MonitorRecreationResult result = {monitorIndices.size() + missingIndependent.size(), 0};
-	for (unsigned int index : monitorIndices)
-	{
-		if (RecreateMonitor(index))
-		{
-			++result.recreated;
-		}
-	}
-	for (unsigned int index : missingIndependent)
-	{
-		if (CreateMonitor(index))
-		{
-			++result.recreated;
-		}
-	}
-
-	VDD_LOG_INFO_STREAM("RecreateAllMonitors: re-enumerated " << result.recreated << "/"
-	                    << result.expected << " monitor(s)");
-	return result;
-}
-
-bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
-{
-	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
-
-	auto paramsIt = m_MonitorCreationParams.find(index);
-	if (paramsIt == m_MonitorCreationParams.end())
-	{
-		VDD_LOG_ERROR_STREAM("RecreateMonitor: creation parameters missing for monitor index=" << index);
-		return false;
-	}
-
-	const MonitorCreationParams params = paramsIt->second;
-	const bool isIndependent = IsIndependentIndexLocked(index);
-	VDD_LOG_INFO_STREAM("RecreateMonitor: re-enumerating monitor index=" << index
-	                    << " so Windows reparses its monitor description");
-
-	if (!DestroyMonitor(index))
-	{
-		if (!isIndependent)
-		{
-			m_PendingMonitorModeRecreation.insert(index);
-		}
-		VDD_LOG_ERROR_STREAM("RecreateMonitor: departure failed for monitor index=" << index);
-		return false;
-	}
-	// DestroyMonitor clears creation and retry state. Preserve both until
-	// CreateMonitor successfully reports arrival, including exceptional exits.
-	m_MonitorCreationParams[index] = params;
-	if (!isIndependent)
-	{
-		// Independent displays never join the Sunshine upstream VDD SETMODES retry set.
-		m_PendingMonitorModeRecreation.insert(index);
-	}
-	Sleep(100);
-
-	const GUID *pClientGuid = params.hasClientGuid ? &params.clientGuid : nullptr;
-	CreateMonitor(index,
-	              pClientGuid,
-	              params.maxNits,
-	              params.minNits,
-	              params.maxFALL,
-	              params.widthCm,
-	              params.heightCm);
-
-	const bool recreated = m_Monitors.count(index) > 0;
-	if (!recreated)
-	{
-		VDD_LOG_ERROR_STREAM("RecreateMonitor: failed to re-enumerate monitor index=" << index);
-	}
-	return recreated;
-}
-
-bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int index, const vector<tuple<int, int, int, int>> &modes)
-{
-	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
-
-	if (IsIndependentIndexLocked(index))
-	{
-		// Independent displays own their mode list; Sunshine upstream VDD mode refreshes skip them.
-		return false;
-	}
-
-	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
-	{
-		return false;
-	}
-
-	auto monIt = m_Monitors.find(index);
-	auto descIt = m_MonitorDescriptionModes.find(index);
-	if (monIt == m_Monitors.end() || monIt->second.handle == nullptr ||
-	    descIt == m_MonitorDescriptionModes.end() || descIt->second.empty() || modes.empty())
-	{
-		return false;
-	}
-
-	// Windows only offers modes that are also in the monitor description it
-	// parsed on arrival, and that parse fixed the preferred mode (index 0).
-	// If both still hold, a target-mode update is enough and the monitor does
-	// not have to depart and arrive again.
-	const auto &description = descIt->second;
-	if (description.front() != modes.front())
-	{
-		return false;
-	}
-	for (const auto &mode : modes)
-	{
-		if (std::find(description.begin(), description.end(), mode) == description.end())
-		{
-			return false;
-		}
-	}
-
-	vector<IDDCX_TARGET_MODE2> targetModes(modes.size());
-	for (size_t i = 0; i < modes.size(); ++i)
-	{
-		CreateTargetMode2(targetModes[i],
-			static_cast<UINT>(get<0>(modes[i])),
-			static_cast<UINT>(get<1>(modes[i])),
-			static_cast<UINT>(get<2>(modes[i])),
-			static_cast<UINT>(get<3>(modes[i])));
-	}
-
-	IDARG_IN_UPDATEMODES2 inArgs = {};
-	inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
-	inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
-	inArgs.pTargetModes = targetModes.data();
-
-	NTSTATUS status = IddCxMonitorUpdateModes2(monIt->second.handle, &inArgs);
-	if (!NT_SUCCESS(status))
-	{
-		VDD_LOG_WARNING_STREAM("RefreshMonitorModes: in-place target-mode update failed for monitor index=" << index
-		                       << " status=0x" << hex << status << dec << "; re-creating the monitor instead");
-		return false;
-	}
-
-	VDD_LOG_INFO_STREAM("RefreshMonitorModes: monitor index=" << index << " already describes all " << modes.size()
-	                    << " modes; updated target modes without re-creation");
-	return true;
-}
-
-int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions)
-{
-	vector<tuple<int, int, int, int>> localModes;
-	{
-		lock_guard<mutex> dataLock(g_DataMutex);
-		localModes = monitorModes;
-	}
-
-	if (localModes.empty())
-	{
-		VDD_LOG_WARNING("RefreshMonitorModes: monitorModes is empty, refusing to push");
-		return 0;
-	}
-
-	int refreshed = 0;
-	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
-	if (refreshMonitorDescription || !m_PendingMonitorModeRecreation.empty())
-	{
-		vector<unsigned int> monitorIndices;
-		if (refreshMonitorDescription)
-		{
-			monitorIndices.reserve(m_MonitorCreationParams.size());
-			for (const auto &pair : m_MonitorCreationParams)
-			{
-				// Independent displays own their mode list; Sunshine upstream VDD SETMODES /
-				// REFRESHMODES never touch them.
-				if (!IsIndependentIndexLocked(pair.first))
-				{
-					monitorIndices.push_back(pair.first);
-				}
-			}
-		}
-		else
-		{
-			for (unsigned int index : m_PendingMonitorModeRecreation)
-			{
-				if (!IsIndependentIndexLocked(index))
-				{
-					monitorIndices.push_back(index);
-				}
-			}
-		}
-
-		// Updating target modes cannot add a mode that is absent from the
-		// monitor-description list cached by Windows. Callers request this
-		// path only when that description must be republished, unless they
-		// allow reuse of a live description that already covers every mode.
-		int updatedInPlace = 0;
-		for (unsigned int index : monitorIndices)
-		{
-			// Departure failures can leave an arrived monitor with its workers
-			// stopped. Finish recreating it instead of accepting an in-place update.
-			if (reuseLiveDescriptions && m_PendingMonitorModeRecreation.count(index) == 0 &&
-			    UpdateTargetModesWithinDescription(index, localModes))
-			{
-				++refreshed;
-				++updatedInPlace;
-				continue;
-			}
-			if (RecreateMonitor(index))
-			{
-				++refreshed;
-			}
-		}
-
-		VDD_LOG_INFO_STREAM("RefreshMonitorModes: published " << localModes.size() << " modes to " << refreshed << "/"
-		                    << monitorIndices.size() << " monitor(s); " << (refreshed - updatedInPlace)
-		                    << " re-enumerated, " << updatedInPlace << " updated in place");
-		return refreshed;
-	}
-
-	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
-	{
-		VDD_LOG_WARNING("RefreshMonitorModes: IddCxMonitorUpdateModes2 not available on this OS");
-		return -1;
-	}
-
-	vector<IDDCX_TARGET_MODE2> targetModes(localModes.size());
-	for (size_t i = 0; i < localModes.size(); ++i)
-	{
-		CreateTargetMode2(targetModes[i],
-			static_cast<UINT>(get<0>(localModes[i])),
-			static_cast<UINT>(get<1>(localModes[i])),
-			static_cast<UINT>(get<2>(localModes[i])),
-			static_cast<UINT>(get<3>(localModes[i])));
-	}
-
-	unsigned int sunshineVddMonitorCount = 0;
-	for (const auto &pair : m_Monitors)
-	{
-		if (pair.second.handle == nullptr || IsIndependentIndexLocked(pair.first))
-		{
-			// Independent displays own their mode list and are skipped by the
-			// Sunshine upstream VDD in-place target mode update.
-			continue;
-		}
-		++sunshineVddMonitorCount;
-
-		IDARG_IN_UPDATEMODES2 inArgs = {};
-		inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
-		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
-		inArgs.pTargetModes = targetModes.data();
-
-		NTSTATUS status = IddCxMonitorUpdateModes2(pair.second.handle, &inArgs);
-		if (NT_SUCCESS(status))
-		{
-			++refreshed;
-			VDD_LOG_DEBUG_STREAM("RefreshMonitorModes: monitor index=" << pair.first
-			                     << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
-		}
-		else
-		{
-			m_PendingMonitorModeRecreation.insert(pair.first);
-			VDD_LOG_WARNING_STREAM("RefreshMonitorModes: monitor index=" << pair.first
-			                       << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
-		}
-	}
-
-	VDD_LOG_INFO_STREAM("RefreshMonitorModes: updated target modes for " << refreshed << "/"
-	                    << sunshineVddMonitorCount << " Sunshine upstream VDD monitor(s) with " << targetModes.size() << " modes");
-	return refreshed;
 }
