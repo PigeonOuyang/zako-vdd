@@ -22,7 +22,7 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
     $body | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
 }
 
-Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorCreationParams' "`n`t`t`tbool RecreateMonitor(" 'params.inc'
+Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorCreationParams' "`n`t`t`tbool IsIndependentIndexLocked(" 'params.inc'
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::PrepareMonitorLocked(' 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'prepare.inc'
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors(' 'batch.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'bool SwapChainProcessor::Start()' 'SwapChainProcessor::~SwapChainProcessor()' 'start.inc'
