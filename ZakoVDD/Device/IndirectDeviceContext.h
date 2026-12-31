@@ -2,6 +2,9 @@
 
 #include "..\Driver.h"
 #include "..\Rendering\SwapChainProcessor.h"
+#include "MonitorState.h"
+
+#include <vdd_display_ioctl.h>
 
 #include <condition_variable>
 #include <cstddef>
@@ -9,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -31,8 +35,48 @@ namespace Microsoft
 			void InitAdapter();
 			void FinishInit();
 
+			// Owner of a live monitor. Sunshine upstream VDD monitors are created by the Sunshine upstream VDD
+			// IOCTL_VDD_COMMAND path (CREATEMONITOR) and use the global EDID/mode
+			// list; independent displays are created from an m_IndependentDisplays record
+			// via IOCTL_VDD_DISPLAY_CONTROL and own a per-monitor EDID/mode list.
+			enum class MonitorOwner
+			{
+				SunshineVdd = 0,
+				Independent = 1
+			};
+
+			// Persistent description of a independent display. Keyed by monitor index
+			// (1..15) in m_IndependentDisplays; index 0 stays reserved for the Sunshine upstream VDD monitor
+			// monitors. The record survives destroy/reload and is only removed by
+			// an explicit DELETE. The stable GUID -> index mapping also keeps the
+			// existing index-addressed frame channel (IOCTL_VDD_OPEN_FRAME_CHANNEL
+			// Index in m_IndependentDisplays maps to the VDD frame channel monitor index without an ABI change.
+			struct IndependentDisplayConfig
+			{
+				GUID guid{};
+				std::wstring name;
+				std::vector<std::tuple<int, int, int, int>> modes;
+				std::vector<BYTE> edid;
+				float physicalWidthCm = 0.0f;
+				float physicalHeightCm = 0.0f;
+			};
+
 			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);
+
+			// Independent display control (IOCTL_VDD_DISPLAY_CONTROL). The caller has
+			// already parsed and validated the request into config; response is
+			// always filled for success statuses.
+			NTSTATUS HandleDisplayControlRequest(UINT32 operation, const IndependentDisplayConfig &config, VDD_DISPLAY_RESPONSE &response);
+			// Sunshine upstream VDD-only teardown used by DESTROYMONITOR; independent displays stay.
+			void DestroySunshineVddMonitors();
+			// Lowest index in 0..15 that is neither an independent display nor occupied by a
+			// Sunshine upstream VDD monitor (or pending Sunshine upstream VDD recreation). Returns -1 if full.
+			int AllocateSunshineVddIndex() const;
+			// Creates every persisted independent display record that is not live.
+			// Used after adapter (re)initialization; records are never dropped on
+			// failure.
+			std::size_t RestoreIndependentDisplays();
 
 			void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
 			void UnassignSwapChain(IDDCX_MONITOR Monitor);
@@ -46,6 +90,7 @@ namespace Microsoft
 			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
 			bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
 			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
+			bool HasIndependentDisplays() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_IndependentDisplays.empty(); }
 			void UnassignAllSwapChains();
 			void DestroyAllMonitors();
 			MonitorRecreationResult RecreateAllMonitors();
@@ -79,8 +124,10 @@ namespace Microsoft
 				float maxFALL = 0.0f;
 				float widthCm = 0.0f;
 				float heightCm = 0.0f;
+				MonitorOwner owner = MonitorOwner::SunshineVdd;
 			};
 
+			bool IsIndependentIndexLocked(unsigned int index) const;
 			bool RecreateMonitor(unsigned int index);
 			bool UpdateTargetModesWithinDescription(unsigned int index, const std::vector<std::tuple<int, int, int, int>> &modes);
 
@@ -109,7 +156,13 @@ namespace Microsoft
 
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
+			bool m_AdapterInitialized = false;
 			mutable std::recursive_mutex m_monitorsMutex;
+			// Persistent independent display records (index -> config, GUID -> index).
+			// Unlike m_Monitors these are NOT cleared by DestroyMonitor or by
+			// driver reload; only an explicit DELETE removes them.
+			std::map<unsigned int, IndependentDisplayConfig> m_IndependentDisplays;
+			std::map<GUID, unsigned int, GuidComparator> m_IndependentDisplayIndex;
 			std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
 			std::map<unsigned int, GUID> m_MonitorGuids;
 			std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams;

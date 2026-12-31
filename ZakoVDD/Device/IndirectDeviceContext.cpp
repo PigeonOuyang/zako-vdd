@@ -81,6 +81,10 @@ IndirectDeviceContext::~IndirectDeviceContext()
 
 void IndirectDeviceContext::InitAdapter()
 {
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+		m_AdapterInitialized = false;
+	}
 	loadSettings();
 	const auto configuredGpu = [] {
 		lock_guard<mutex> lock(g_DataMutex);
@@ -140,7 +144,9 @@ void IndirectDeviceContext::InitAdapter()
 		numVirtualDisplays = 1;
 	}
 
-	AdapterCaps.MaxMonitorsSupported = numVirtualDisplays;
+	// Report the full index space (0 = Sunshine upstream VDD, 1..15 = independent displays)
+	// so independent displays can be created even when the Sunshine VDD count is 1.
+	AdapterCaps.MaxMonitorsSupported = VDD_DISPLAY_CAPACITY;
 	AdapterCaps.EndPointDiagnostics.Size = sizeof(AdapterCaps.EndPointDiagnostics);
 	AdapterCaps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
 	AdapterCaps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
@@ -193,6 +199,10 @@ void IndirectDeviceContext::InitAdapter()
 		}
 
 		m_Adapter = AdapterInitOut.AdapterObject;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+			m_AdapterInitialized = true;
+		}
 		VDD_LOG_DEBUG("Adapter handle stored successfully.");
 
 		auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(AdapterInitOut.AdapterObject);
@@ -221,4 +231,9 @@ void IndirectDeviceContext::FinishInit()
 		preference = Options.Adapter;
 	}
 	preference.apply(m_Adapter);
+
+	// Recreate persisted independent displays after the OS finished adapter init
+	// (e.g. following a driver reload). Idempotent: live monitors are skipped,
+	// failed creations keep their records for a later retry.
+	RestoreIndependentDisplays();
 }

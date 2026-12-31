@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 
@@ -247,6 +248,151 @@ void UpdateEdidFreeSyncRange(vector<BYTE> &edid, BYTE minHz, BYTE maxHz)
 		pos += length + 1;
 	}
 	VDD_LOG_WARNING("AMD FreeSync VSDB not found in EDID");
+}
+
+namespace
+{
+constexpr size_t kIndependentDisplayEdidSize = 256;
+// 0xFC descriptor: 00 00 00 FC 00 followed by 13 name bytes (bytes 72..89).
+constexpr size_t kEdidFcDescriptorOffset = 72;
+constexpr size_t kEdidFcNameOffset = 77;
+constexpr size_t kEdidFcNameLength = 13;
+
+uint64_t HashDisplayGuid(const GUID &guid)
+{
+	uint64_t hash = 1469598103934665603ULL;
+	auto mix = [&hash](BYTE value)
+	{
+		hash ^= value;
+		hash *= 1099511628211ULL;
+	};
+	const BYTE bytes[16] = {
+		static_cast<BYTE>(guid.Data1 & 0xFF),
+		static_cast<BYTE>((guid.Data1 >> 8) & 0xFF),
+		static_cast<BYTE>((guid.Data1 >> 16) & 0xFF),
+		static_cast<BYTE>((guid.Data1 >> 24) & 0xFF),
+		static_cast<BYTE>(guid.Data2 & 0xFF),
+		static_cast<BYTE>((guid.Data2 >> 8) & 0xFF),
+		static_cast<BYTE>(guid.Data3 & 0xFF),
+		static_cast<BYTE>((guid.Data3 >> 8) & 0xFF),
+		guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
+		guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]};
+	for (BYTE value : bytes)
+	{
+		mix(value);
+	}
+	// Final avalanche so every derived bit depends on the whole GUID.
+	hash ^= hash >> 33;
+	hash *= 0xff51afd7ed558ccdULL;
+	hash ^= hash >> 33;
+	hash *= 0xc4ceb9fe1a85ec53ULL;
+	hash ^= hash >> 33;
+	return hash;
+}
+}
+
+vector<BYTE> BuildIndependentDisplayEdid(const wstring &name, const GUID &guid, float widthCm, float heightCm)
+{
+	// Always start from the built-in template, never from s_KnownMonitorEdid:
+	// user CustomEdid / user_edid.bin must not leak into independent displays and
+	// each independent display must own a unique identity. Dolby Vision blocks are
+	// deliberately not appended so global HDR toggles cannot change independent
+	// EDID contents.
+	const auto profile = static_cast<VddEdid::Profile>(gEdidProfile.load());
+	vector<BYTE> edid = VddEdid::GetDefaultEdid(profile, false);
+	if (edid.size() != kIndependentDisplayEdidSize)
+	{
+		edid.resize(kIndependentDisplayEdidSize, 0);
+	}
+
+	// Unique product code (bytes 10-11) and serial number (bytes 12-15) derived
+	// from the full 128-bit GUID so per-EDID mode lookups cannot collide.
+	const uint64_t hash = HashDisplayGuid(guid);
+	const uint16_t productCode = static_cast<uint16_t>((hash >> 32) & 0xFFFF);
+	const uint32_t serialNumber = static_cast<uint32_t>(hash & 0xFFFFFFFF);
+	edid[10] = static_cast<BYTE>(productCode & 0xFF);
+	edid[11] = static_cast<BYTE>((productCode >> 8) & 0xFF);
+	edid[12] = static_cast<BYTE>(serialNumber & 0xFF);
+	edid[13] = static_cast<BYTE>((serialNumber >> 8) & 0xFF);
+	edid[14] = static_cast<BYTE>((serialNumber >> 16) & 0xFF);
+	edid[15] = static_cast<BYTE>((serialNumber >> 24) & 0xFF);
+
+	// 0xFC monitor name descriptor: 13 ASCII bytes (0x20..0x7E). Short names are
+	// terminated with 0x0A and padded with spaces; invalid characters become
+	// spaces.
+	BYTE nameBytes[kEdidFcNameLength];
+	for (size_t i = 0; i < kEdidFcNameLength; ++i)
+	{
+		nameBytes[i] = 0x20;
+	}
+	size_t begin = 0;
+	size_t end = name.size();
+	while (begin < end && name[begin] == L' ')
+	{
+		++begin;
+	}
+	while (end > begin && name[end - 1] == L' ')
+	{
+		--end;
+	}
+	size_t len = 0;
+	for (size_t i = begin; i < end && len < kEdidFcNameLength; ++i)
+	{
+		const wchar_t ch = name[i];
+		nameBytes[len++] = (ch >= 0x20 && ch <= 0x7E) ? static_cast<BYTE>(ch) : static_cast<BYTE>(0x20);
+	}
+	if (len == 0)
+	{
+		const wchar_t fallback[] = L"Display";
+		for (size_t i = 0; fallback[i] != 0 && len < kEdidFcNameLength; ++i)
+		{
+			nameBytes[len++] = static_cast<BYTE>(fallback[i]);
+		}
+	}
+	if (len < kEdidFcNameLength)
+	{
+		nameBytes[len] = 0x0A;
+	}
+	edid[kEdidFcDescriptorOffset + 0] = 0x00;
+	edid[kEdidFcDescriptorOffset + 1] = 0x00;
+	edid[kEdidFcDescriptorOffset + 2] = 0x00;
+	edid[kEdidFcDescriptorOffset + 3] = 0xFC;
+	edid[kEdidFcDescriptorOffset + 4] = 0x00;
+	for (size_t i = 0; i < kEdidFcNameLength; ++i)
+	{
+		edid[kEdidFcNameOffset + i] = nameBytes[i];
+	}
+
+	if (widthCm > 0.0f)
+	{
+		int width = static_cast<int>(widthCm);
+		if (width < 1)
+		{
+			width = 1;
+		}
+		if (width > 255)
+		{
+			width = 255;
+		}
+		edid[21] = static_cast<BYTE>(width);
+	}
+	if (heightCm > 0.0f)
+	{
+		int height = static_cast<int>(heightCm);
+		if (height < 1)
+		{
+			height = 1;
+		}
+		if (height > 255)
+		{
+			height = 255;
+		}
+		edid[22] = static_cast<BYTE>(height);
+	}
+
+	edid[127] = CalculateEdidChecksum(edid);
+	edid[255] = CalculateCeaChecksum(edid);
+	return edid;
 }
 
 static vector<BYTE> LoadEdid(const string &filePath)

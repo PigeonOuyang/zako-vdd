@@ -67,6 +67,18 @@ void ReloadDriver()
 		UINT oldNumVirtualDisplays = numVirtualDisplays;
 		VDD_LOG_DEBUG_STREAM("Saving current monitor count for cleanup: " << oldNumVirtualDisplays);
 
+		// Re-registering the IddCx adapter while independent virtual displays are
+		// active tears them down and cannot be done safely in-place. Keep the
+		// adapter and independent displays alive; only Sunshine upstream VDD monitors are refreshed.
+		if (pContext->pContext->HasIndependentDisplays())
+		{
+			VDD_LOG_INFO("ReloadDriver: independent displays present; refreshing Sunshine upstream VDD monitors without reinitializing adapter");
+			pContext->pContext->DestroySunshineVddMonitors();
+			Sleep(100);
+			VDD_LOG_INFO(("Driver reload completed (independent displays preserved). Sunshine upstream VDD monitor count " + to_string(oldNumVirtualDisplays) + " to " + to_string(numVirtualDisplays)).c_str());
+			return;
+		}
+
 		VDD_LOG_DEBUG("Cleaning up existing monitors before reload");
 		if (pContext->pContext->HasActiveSwapChain())
 		{
@@ -90,6 +102,12 @@ void ReloadDriver()
 		VDD_LOG_DEBUG("Waiting for adapter initialization to stabilize");
 		Sleep(100);
 
+		// Independent display records survive the reload (DestroyAllMonitors only
+		// tears down live handles); recreate them on the reinitialized adapter.
+		// Failed creations keep their records for a later retry.
+		const std::size_t restoredIndependent = pContext->pContext->RestoreIndependentDisplays();
+		VDD_LOG_INFO_STREAM("Independent displays restored after reload: " << restoredIndependent);
+
 		VDD_LOG_INFO(("Driver reload completed successfully. Monitor count changed from " + to_string(oldNumVirtualDisplays) + " to " + to_string(numVirtualDisplays)).c_str());
 	}
 		catch (const exception &e)
@@ -100,6 +118,7 @@ void ReloadDriver()
 		{
 			LoadDriverSettings();
 			pContext->pContext->InitAdapter();
+			pContext->pContext->RestoreIndependentDisplays();
 			VDD_LOG_WARNING("Adapter reinitialized after exception");
 		}
 		catch (...)
@@ -115,6 +134,7 @@ void ReloadDriver()
 		{
 			LoadDriverSettings();
 			pContext->pContext->InitAdapter();
+			pContext->pContext->RestoreIndependentDisplays();
 			VDD_LOG_WARNING("Adapter reinitialized after unknown exception");
 		}
 		catch (...)
@@ -436,6 +456,18 @@ void HandleCreateMonitorCommand(wchar_t *param)
 
 	for (unsigned int i = 0; i < numVirtualDisplays; i++)
 	{
+		// Sunshine upstream VDD CREATEMONITOR never creates or overwrites independent displays:
+		// pick the lowest free Sunshine VDD index (0 first), skipping independent displays and
+		// occupied indices.
+		const int allocatedIndex = pContext->pContext->AllocateSunshineVddIndex();
+		if (allocatedIndex < 0)
+		{
+			VDD_LOG_ERROR_STREAM("CREATEMONITOR: no free Sunshine upstream VDD monitor index for display " << i
+			                     << " (independent displays occupy 1..15; index 0 is reserved for Sunshine upstream VDD)");
+			break;
+		}
+		const unsigned int index = static_cast<unsigned int>(allocatedIndex);
+
 		const GUID *pGuid = nullptr;
 		float maxNits = 1000.0f, minNits = 0.0001f, maxFALL = 1000.0f;
 		float widthCm = 0.0f, heightCm = 0.0f;
@@ -453,7 +485,7 @@ void HandleCreateMonitorCommand(wchar_t *param)
 			widthCm = mp.widthCm;
 			heightCm = mp.heightCm;
 		}
-		pContext->pContext->CreateMonitor(i, pGuid, maxNits, minNits, maxFALL, widthCm, heightCm);
+		pContext->pContext->CreateMonitor(index, pGuid, maxNits, minNits, maxFALL, widthCm, heightCm);
 	}
 }
 
@@ -473,16 +505,18 @@ void HandleDestroyMonitorCommand(wchar_t *)
 		return;
 	}
 
-	VDD_LOG_INFO("Starting monitor destruction process");
+	VDD_LOG_INFO("Starting monitor destruction process (Sunshine upstream VDD monitors only)");
 	VDD_LOG_DEBUG("Preparing system for monitor destruction");
 	Sleep(50);
 
 	try
 	{
-		pContext->pContext->DestroyAllMonitors();
+		// DESTROYMONITOR only tears down Sunshine upstream VDD monitors; independent displays are
+		// owned by IOCTL_VDD_DISPLAY_CONTROL and must not be touched here.
+		pContext->pContext->DestroySunshineVddMonitors();
 		VDD_LOG_DEBUG("Allowing system to stabilize after monitor destruction");
 		Sleep(100);
-		VDD_LOG_INFO("All monitors destroyed successfully");
+		VDD_LOG_INFO("Sunshine upstream VDD monitors destroyed successfully");
 	}
 	catch (const exception &e)
 	{

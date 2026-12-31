@@ -33,6 +33,39 @@ static ColourSettingsSnapshot GetColourSettingsSnapshot()
 	return {ColourFormat, SDRCOLOUR, HDRCOLOUR};
 }
 
+// Independent displays publish their mode list keyed by the exact EDID bytes they
+// were created with. Sunshine upstream VDD monitors are absent from this map and keep using
+// the global monitorModes list.
+static bool LookupIndependentDescriptionModes(const IDDCX_MONITOR_DESCRIPTION &description, vector<tuple<int, int, int, int>> &modes)
+{
+	if (description.Type != IDDCX_MONITOR_DESCRIPTION_TYPE_EDID || description.pData == nullptr || description.DataSize == 0)
+	{
+		return false;
+	}
+	const BYTE *begin = static_cast<const BYTE *>(description.pData);
+	vector<BYTE> key(begin, begin + description.DataSize);
+	lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+	auto it = s_DescriptionModes.find(key);
+	if (it == s_DescriptionModes.end())
+	{
+		return false;
+	}
+	modes = it->second;
+	return true;
+}
+
+static bool LookupIndependentTargetModes(IDDCX_MONITOR monitor, vector<tuple<int, int, int, int>> &modes)
+{
+	lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+	auto it = s_TargetModes.find(monitor);
+	if (it == s_TargetModes.end())
+	{
+		return false;
+	}
+	modes = it->second;
+	return true;
+}
+
 template <typename BitsField>
 static void ApplyBitsPerComponent(BitsField &target, const ColourSettingsSnapshot &colourSettings)
 {
@@ -95,8 +128,10 @@ VirtualDisplayDriverParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTI
 {
 	VDD_LOG_DEBUG_STREAM("Parsing monitor description. Input buffer count: " << pInArgs->MonitorModeBufferInputCount);
 
-	// Take a local snapshot of monitorModes under lock to prevent data races
+	// Independent displays resolve their own mode list from the EDID bytes; Sunshine upstream VDD
+	// monitors fall back to the global monitorModes snapshot.
 	vector<tuple<int, int, int, int>> localModes;
+	if (!LookupIndependentDescriptionModes(pInArgs->MonitorDescription, localModes))
 	{
 		lock_guard<mutex> dataLock(g_DataMutex);
 		localModes = monitorModes;
@@ -212,10 +247,10 @@ _Use_decl_annotations_
 	NTSTATUS
 	VirtualDisplayDriverMonitorQueryModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_QUERYTARGETMODES *pInArgs, IDARG_OUT_QUERYTARGETMODES *pOutArgs) ////////////////////////////////////////////////////////////////////////////////
 {
-	UNREFERENCED_PARAMETER(MonitorObject);
-
-	// Take a local snapshot of monitorModes under lock to prevent data races
+	// Independent displays answer with their own mode list; Sunshine upstream VDD monitors fall
+	// back to the global monitorModes snapshot.
 	vector<tuple<int, int, int, int>> localModes;
+	if (!LookupIndependentTargetModes(MonitorObject, localModes))
 	{
 		lock_guard<mutex> dataLock(g_DataMutex);
 		localModes = monitorModes;
@@ -364,13 +399,18 @@ _Use_decl_annotations_
 	const IDARG_IN_PARSEMONITORDESCRIPTION2 *pInArgs,
 	IDARG_OUT_PARSEMONITORDESCRIPTION *pOutArgs)
 {
-	// Take a local snapshot of monitorModes under lock to prevent data races
+	// Independent displays resolve their own mode list from the EDID bytes; Sunshine upstream VDD
+	// monitors fall back to the global monitorModes snapshot.
 	vector<tuple<int, int, int, int>> localModes;
 	ColourSettingsSnapshot colourSettings;
 	{
 		lock_guard<mutex> dataLock(g_DataMutex);
-		localModes = monitorModes;
 		colourSettings = {ColourFormat, SDRCOLOUR, HDRCOLOUR};
+	}
+	if (!LookupIndependentDescriptionModes(pInArgs->MonitorDescription, localModes))
+	{
+		lock_guard<mutex> dataLock(g_DataMutex);
+		localModes = monitorModes;
 	}
 
 	VDD_LOG_DEBUG_STREAM("Parsing monitor description:"
@@ -455,13 +495,18 @@ _Use_decl_annotations_
 	                     << "\n  MonitorObject Handle: " << static_cast<void *>(MonitorObject)
 	                     << "\n  TargetModeBufferInputCount: " << pInArgs->TargetModeBufferInputCount);
 
-	// Take a local snapshot of monitorModes under lock to prevent data races
+	// Independent displays answer with their own mode list; Sunshine upstream VDD monitors fall
+	// back to the global monitorModes snapshot.
 	vector<tuple<int, int, int, int>> localModes;
 	wstring colourFormat;
 	{
 		lock_guard<mutex> dataLock(g_DataMutex);
-		localModes = monitorModes;
 		colourFormat = ColourFormat;
+	}
+	if (!LookupIndependentTargetModes(MonitorObject, localModes))
+	{
+		lock_guard<mutex> dataLock(g_DataMutex);
+		localModes = monitorModes;
 	}
 
 	vector<IDDCX_TARGET_MODE2> TargetModes(localModes.size());
