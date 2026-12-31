@@ -1,11 +1,27 @@
 name: Virtual Display Driver Building
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag for version stamping (only publish when confirm is enabled and tag is set), e.g. v0.19.4'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Confirm: create and publish a GitHub Release for release_tag'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark the published release as Pre-release'
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - main
       - master
       - sunshine
+      - feature/spaceos-stage
     tags:
       - 'v*'
   pull_request:
@@ -13,6 +29,7 @@ on:
       - main
       - master
       - sunshine
+      - feature/spaceos-stage
 jobs:
   build:
     runs-on: windows-2022
@@ -148,8 +165,18 @@ jobs:
           # Git tag name only; suffixes such as "-zak2333" make Windows unable
           # to parse/display the installed driver version correctly.
           $ref = "${{ github.ref }}"
-          if ($ref -match '^refs/tags/v(.+)$') {
+          $tagVersion = $null
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}" -ne "") {
+            $requestedTag = "${{ inputs.release_tag }}".Trim()
+            if ($requestedTag -match '^v(.+)$') {
+              $tagVersion = $Matches[1]
+            } else {
+              $tagVersion = $requestedTag
+            }
+          } elseif ($ref -match '^refs/tags/v(.+)$') {
             $tagVersion = $Matches[1]
+          }
+          if ($tagVersion) {
             $numericMatch = [regex]::Match($tagVersion, '^\d+(?:\.\d+){0,3}')
             if (-not $numericMatch.Success) {
               Write-Error "Tag '$tagVersion' does not start with a numeric version"
@@ -266,9 +293,9 @@ jobs:
             tools\vulkan_hdr_probe\build\vulkan_hdr_probe.exe
 
   release:
-    name: Create Release
+    name: Publish Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.release_tag != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -281,6 +308,7 @@ jobs:
 
       - name: Package release zip
         run: |
+          set -euo pipefail
           cd driver-x64
           zip -j ../zakovdd.zip \
             x64/Release/ZakoVDD/ZakoVDD.dll \
@@ -297,21 +325,49 @@ jobs:
                           zako_vulkan_hdr_bridge.dll VkLayer_zako_virtual_hdr.json vulkan_hdr_probe.exe; do
             unzip -l zakovdd.zip "$required" >/dev/null
           done
-          ls -la zakovdd.zip
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
-        with:
-          files: zakovdd.zip
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+          sha256sum zakovdd.zip > SHA256SUMS.txt
+          ls -la zakovdd.zip SHA256SUMS.txt
 
-      - name: Notify Sunshine to update VDD version
-        if: ${{ !contains(github.ref_name, '-') }}
-        continue-on-error: true
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.SUNSHINE_DISPATCH_TOKEN }}
-          repository: qiin2333/foundation-sunshine
-          event-type: driver-release
-          client-payload: '{"component": "vdd", "version": "${{ github.ref_name }}"}'
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          COMMIT: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error title=Release::Invalid release_tag '$TAG' (expected e.g. v0.19.4)"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "::error title=Release::$TAG already exists"
+            exit 1
+          fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## ZakoVDD ${TAG}"
+            echo
+            echo "SpaceOS Stage 独立虚拟屏驱动首版发行包，包含按需创建/销毁的独立虚拟显示器控制接口与按 EDID 隔离的模式列表。"
+            echo
+            echo "- 提交：\`${COMMIT}\`"
+            echo "- 产物：\`zakovdd.zip\`"
+            echo "- 驱动版本：由 CI 构建时按 tag 生成"
+            echo
+            echo "### SHA256"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "> 未配置 SIGNING_CERT_PFX 时为 CI 测试签名；正式分发前请配置签名 Secrets。"
+          } > "$notes"
+          args=(release create "$TAG" zakovdd.zip SHA256SUMS.txt --repo "$REPO" --target "$COMMIT"
+            --title "ZakoVDD ${TAG}" --notes-file "$notes")
+          if [ "$PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          gh "${args[@]}"
