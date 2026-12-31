@@ -15,6 +15,7 @@
 #include <sstream>
 #include <tuple>
 #include <vector>
+#include <utility>
 
 using namespace std;
 using namespace Microsoft::IndirectDisp;
@@ -32,32 +33,41 @@ static UINT32 RefreshRateFromMode(const tuple<int, int, int, int> &mode)
 	return static_cast<UINT32>((static_cast<double>(num) / static_cast<double>(den)) + 0.5);
 }
 
-void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
+bool IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
-	auto existingMonitor = m_Monitors.find(index);
-	if (existingMonitor != m_Monitors.end() && existingMonitor->second != nullptr)
-	{
-		VDD_LOG_INFO_STREAM("Monitor " << (index + 1) << " already exists; treating duplicate create as success");
-		return;
-	}
-
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	if (m_IdleRestart.Reserved())
+		return false;
 	if (VddEdid::UseDefaultLuminanceIfInvalid(maxNits, minNits, maxFALL))
 	{
 		VDD_LOG_WARNING("Invalid monitor luminance parameters; using defaults (max=1000, min=0.0001, MaxFALL=1000 nits)");
 	}
 
-	// An index with a persistent independent display record is always created as that
-	// independent display: its own EDID, mode list and GUID. Sunshine upstream VDD parameters
-	// (client GUID, global modes, global HDR/FreeSync/physical-size patches)
-	// are ignored for independent display indices.
 	auto independentIt = m_IndependentDisplays.find(index);
 	const bool isIndependent = independentIt != m_IndependentDisplays.end();
 	if (isIndependent && independentIt->second.modes.empty())
 	{
 		VDD_LOG_ERROR_STREAM("CreateMonitor: independent display index=" << index << " has no modes; refusing to create");
-		return;
+		return false;
 	}
+
+	MonitorCreationParams requested = {
+		pClientGuid != nullptr, pClientGuid ? *pClientGuid : GUID{},
+		maxNits, minNits, maxFALL, widthCm, heightCm,
+		isIndependent ? MonitorOwner::Independent : MonitorOwner::SunshineVdd};
+	if (isIndependent)
+	{
+		requested.hasClientGuid = false;
+		requested.clientGuid = independentIt->second.guid;
+	}
+	bool reuse;
+	if (!PrepareMonitorLocked(index, requested, reuse))
+	{
+		VDD_LOG_ERROR_STREAM("Cannot replace monitor " << index << ": previous monitor is still present");
+		return false;
+	}
+	if (reuse)
+		return true;
 
 	wstring logMessage = L"Creating Monitor: " + to_wstring(index + 1);
 	string narrowLogMessage = WStringToString(logMessage);
@@ -78,25 +88,23 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IndirectDeviceContextWrapper);
 
 	vector<tuple<int, int, int, int>> descriptionModes;
-	vector<BYTE> independentEdid;
-	vector<BYTE> *pMonitorEdid = nullptr;
+	vector<BYTE> edid;
 	if (isIndependent)
 	{
 		descriptionModes = independentIt->second.modes;
-		independentEdid = independentIt->second.edid;
-		if (independentEdid.size() < 128)
+		edid = independentIt->second.edid;
+		if (edid.size() < 128)
 		{
-			independentEdid = BuildIndependentDisplayEdid(independentIt->second.name,
-			                                      independentIt->second.guid,
-			                                      independentIt->second.physicalWidthCm,
-			                                      independentIt->second.physicalHeightCm);
-			independentIt->second.edid = independentEdid;
+			edid = BuildIndependentDisplayEdid(independentIt->second.name,
+			                                   independentIt->second.guid,
+			                                   independentIt->second.physicalWidthCm,
+			                                   independentIt->second.physicalHeightCm);
+			independentIt->second.edid = edid;
 		}
-		pMonitorEdid = &independentEdid;
 		VDD_LOG_INFO_STREAM("CreateMonitor: using independent display record index=" << index
 		                    << " name=" << WStringToString(independentIt->second.name)
 		                    << " modes=" << descriptionModes.size()
-		                    << " edid=" << independentEdid.size() << " bytes");
+		                    << " edid=" << edid.size() << " bytes");
 	}
 	else
 	{
@@ -131,36 +139,26 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 			freeSyncMaxHz = static_cast<BYTE>(rounded);
 		}
 
-		unique_lock<mutex> edidLock(s_EdidMapMutex, defer_lock);
-		if (pClientGuid != nullptr)
+		// Keep each connector's description alive until departure, even if
+		// another monitor is created with the same client GUID.
+		edid = s_KnownMonitorEdid;
+		if (edid.size() < 128 || edid.size() > UINT_MAX)
 		{
-			edidLock.lock();
-			auto it = s_ClientGuidEdidMap.find(*pClientGuid);
-			if (it == s_ClientGuidEdidMap.end())
-			{
-				it = s_ClientGuidEdidMap.emplace(*pClientGuid, s_KnownMonitorEdid).first;
-				ModifyEdidSerialNumber(it->second, *pClientGuid);
-				VDD_LOG_DEBUG_STREAM("Created new EDID with serial number based on client GUID for monitor " << (index + 1));
-			}
-			else
-			{
-				VDD_LOG_DEBUG_STREAM("Using existing EDID for client GUID (monitor " << (index + 1) << ")");
-			}
-			pMonitorEdid = &it->second;
+			VDD_LOG_ERROR("Invalid monitor EDID size");
+			return false;
 		}
-		else
-		{
-			pMonitorEdid = &s_KnownMonitorEdid;
-		}
-
-		UpdateEdidHdrMetadata(*pMonitorEdid, maxNits, minNits, maxFALL);
-		UpdateEdidFreeSyncRange(*pMonitorEdid, freeSyncMinHz, freeSyncMaxHz);
+		if (pClientGuid)
+			ModifyEdidSerialNumber(edid, *pClientGuid);
+		UpdateEdidHdrMetadata(edid, maxNits, minNits, maxFALL);
+		UpdateEdidFreeSyncRange(edid, freeSyncMinHz, freeSyncMaxHz);
 		if (widthCm > 0 || heightCm > 0)
-		{
-			UpdateEdidPhysicalSize(*pMonitorEdid, widthCm, heightCm);
-		}
-
-		(*pMonitorEdid)[127] = CalculateEdidChecksum(*pMonitorEdid);
+			UpdateEdidPhysicalSize(edid, widthCm, heightCm);
+		edid[127] = CalculateEdidChecksum(edid);
+	}
+	if (edid.size() < 128 || edid.size() > UINT_MAX)
+	{
+		VDD_LOG_ERROR("Invalid monitor EDID size");
+		return false;
 	}
 
 	IDDCX_MONITOR_INFO MonitorInfo = {};
@@ -169,20 +167,11 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	MonitorInfo.ConnectorIndex = index;
 	MonitorInfo.MonitorDescription.Size = sizeof(MonitorInfo.MonitorDescription);
 	MonitorInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-	if (pMonitorEdid->size() > UINT_MAX)
-	{
-		VDD_LOG_ERROR("Edid size passes UINT_Max, escape to prevent loading borked display");
-	}
-	else
-	{
-		MonitorInfo.MonitorDescription.DataSize = static_cast<UINT>(pMonitorEdid->size());
-	}
-	MonitorInfo.MonitorDescription.pData = pMonitorEdid->data();
+	MonitorInfo.MonitorDescription.DataSize = static_cast<UINT>(edid.size());
+	MonitorInfo.MonitorDescription.pData = edid.data();
 
 	if (isIndependent)
 	{
-		// Independent displays always use their record GUID as ContainerId and never
-		// touch the Sunshine upstream VDD client GUID EDID cache.
 		MonitorInfo.MonitorContainerId = independentIt->second.guid;
 		VDD_LOG_DEBUG_STREAM("Using independent display record GUID as container ID for monitor " << (index + 1));
 	}
@@ -201,206 +190,231 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	MonitorCreate.ObjectAttributes = &Attr;
 	MonitorCreate.pMonitorInfo = &MonitorInfo;
 
-	IDARG_OUT_MONITORCREATE MonitorCreateOut;
-	NTSTATUS Status = IddCxMonitorCreate(m_Adapter, &MonitorCreate, &MonitorCreateOut);
-	if (NT_SUCCESS(Status))
+	const auto edidKey = edid;
+	if (isIndependent)
 	{
-		VDD_LOG_DEBUG("Monitor created successfully.");
-		IDDCX_MONITOR newMonitor = MonitorCreateOut.MonitorObject;
+		lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+		s_DescriptionModes[edidKey] = descriptionModes;
+	}
 
-		if (newMonitor == nullptr)
-		{
-			VDD_LOG_ERROR("Invalid monitor handle");
-			return;
-		}
-
-		auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorCreateOut.MonitorObject);
-		pContext->pContext = this;
-
+	IDDCX_MONITOR newMonitor = nullptr;
+	{
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+		newMonitor = CreateAndArriveMonitorLocked(index, MonitorCreate, std::move(edid), isIndependent ? &descriptionModes : nullptr);
+	}
+	if (!newMonitor)
+	{
 		if (isIndependent)
 		{
-			// Publish the per-monitor mode tables before arrival so the OS's
-			// description/target-mode callbacks resolve this monitor to its own
-			// mode list. Sunshine upstream VDD monitors never appear in these maps.
 			lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
-			s_DescriptionModes[independentEdid] = descriptionModes;
-			s_TargetModes[newMonitor] = descriptionModes;
+			s_DescriptionModes.erase(edidKey);
 		}
+		return false;
+	}
 
-		IDARG_OUT_MONITORARRIVAL ArrivalOut;
-		Status = IddCxMonitorArrival(newMonitor, &ArrivalOut);
-		if (NT_SUCCESS(Status))
+	m_MonitorCreationParams[index] = requested;
+	m_MonitorDescriptionModes[index] = descriptionModes;
+	m_PendingMonitorModeRecreation.erase(index);
+
+	{
+		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
+		MonitorHdrSettings hdrSettings;
+		hdrSettings.maxNits = maxNits;
+		hdrSettings.minNits = minNits;
+		hdrSettings.maxFALL = maxFALL;
+		s_MonitorHdrSettingsMap[newMonitor] = hdrSettings;
+	}
+
+	VDD_LOG_DEBUG("Monitor arrival successfully reported.");
+	return true;
+}
+
+// Called with the lifecycle mutex held. A connector number alone does not
+// identify a client. A failed departure may also have stopped its worker.
+bool IndirectDeviceContext::PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse)
+{
+	reuse = false;
+	const auto monitor = m_Monitors.find(index);
+	if (monitor == m_Monitors.end())
+		return true;
+	if (!monitor->second.arrived)
+		return false;
+
+	const auto previous = m_MonitorCreationParams.find(index);
+	if (!monitor->second.retryDeparture && previous != m_MonitorCreationParams.end())
+	{
+		const auto &current = previous->second;
+		reuse = current.hasClientGuid == requested.hasClientGuid &&
+		        (!requested.hasClientGuid || IsEqualGUID(current.clientGuid, requested.clientGuid)) &&
+		        current.maxNits == requested.maxNits && current.minNits == requested.minNits &&
+		        current.maxFALL == requested.maxFALL && current.widthCm == requested.widthCm &&
+		        current.heightCm == requested.heightCm;
+	}
+	return reuse || DestroyMonitor(index);
+}
+
+IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE &create, std::vector<BYTE> edid, const std::vector<std::tuple<int, int, int, int>> *independentModes)
+{
+	// A duplicate command can follow a failed departure. Never overwrite the
+	// original handle or its EDID. Allocate the registration before taking
+	// ownership of a WDF object.
+	auto inserted = m_Monitors.emplace(index, MonitorRegistration{nullptr, ++m_NextMonitorGeneration, false, std::move(edid)});
+	if (!inserted.second)
+	{
+		VDD_LOG_DEBUG("Ignoring duplicate monitor creation");
+		return nullptr;
+	}
+
+	auto &registration = inserted.first->second;
+	IDARG_OUT_MONITORCREATE created = {};
+	NTSTATUS status;
+	bool publishedTargetModes = false;
+	try
+	{
+		status = IddCxMonitorCreate(m_Adapter, &create, &created);
+		if (NT_SUCCESS(status) && created.MonitorObject)
 		{
-			m_Monitors[index] = newMonitor;
-			if (isIndependent)
-			{
-				// Independent display GUID identity lives in m_IndependentDisplays; keep the
-				// Sunshine upstream VDD client-GUID bookkeeping untouched.
-				m_MonitorGuids.erase(index);
-			}
-			else if (pClientGuid != nullptr)
-			{
-				m_MonitorGuids[index] = *pClientGuid;
-			}
-			else
-			{
-				m_MonitorGuids.erase(index);
-			}
-
-			MonitorCreationParams creationParams;
-			creationParams.owner = isIndependent ? MonitorOwner::Independent : MonitorOwner::SunshineVdd;
-			if (isIndependent)
-			{
-				creationParams.hasClientGuid = false;
-				creationParams.clientGuid = independentIt->second.guid;
-			}
-			else if (pClientGuid != nullptr)
-			{
-				creationParams.hasClientGuid = true;
-				creationParams.clientGuid = *pClientGuid;
-			}
-			creationParams.maxNits = maxNits;
-			creationParams.minNits = minNits;
-			creationParams.maxFALL = maxFALL;
-			creationParams.widthCm = widthCm;
-			creationParams.heightCm = heightCm;
-			m_MonitorCreationParams[index] = creationParams;
-			m_MonitorDescriptionModes[index] = descriptionModes;
-			m_PendingMonitorModeRecreation.erase(index);
-
-			{
-				lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
-				MonitorHdrSettings hdrSettings;
-				hdrSettings.maxNits = maxNits;
-				hdrSettings.minNits = minNits;
-				hdrSettings.maxFALL = maxFALL;
-				s_MonitorHdrSettingsMap[newMonitor] = hdrSettings;
-			}
-
-			VDD_LOG_DEBUG("Monitor arrival successfully reported.");
-		}
-		else
-		{
-			VDD_LOG_ERROR_STREAM("Failed to report monitor arrival. Status: " << Status);
-			if (isIndependent)
+			registration.handle = created.MonitorObject;
+			auto *context = WdfObjectGet_IndirectDeviceContextWrapper(registration.handle);
+			context->pContext = this;
+			context->monitorGeneration = registration.generation;
+			if (independentModes && !independentModes->empty())
 			{
 				lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
-				s_DescriptionModes.erase(independentEdid);
-				s_TargetModes.erase(newMonitor);
+				s_TargetModes[registration.handle] = *independentModes;
+				publishedTargetModes = true;
 			}
-			WdfObjectDelete(newMonitor);
+			IDARG_OUT_MONITORARRIVAL arrival = {};
+			status = m_callbacks.Register(registration.handle, registration.generation)
+				? IddCxMonitorArrival(registration.handle, &arrival) : STATUS_UNSUCCESSFUL;
+			if (NT_SUCCESS(status))
+			{
+				registration.arrived = true;
+				return registration.handle;
+			}
 		}
 	}
-	else
+	catch (...)
 	{
-		VDD_LOG_ERROR_STREAM("Failed to create monitor. Status: " << Status);
+		if (publishedTargetModes)
+		{
+			lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+			s_TargetModes.erase(registration.handle);
+		}
+		if (registration.handle)
+		{
+			m_callbacks.Remove(registration.handle, registration.generation);
+			WdfObjectDelete(registration.handle);
+		}
+		m_Monitors.erase(inserted.first);
+		throw;
 	}
+
+	// Arrival failed before IddCx took ownership. There is no departure to
+	// report for this object. Release it while the EDID is still alive.
+	const bool failedArrival = registration.handle != nullptr;
+	if (failedArrival)
+	{
+		if (publishedTargetModes)
+		{
+			lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+			s_TargetModes.erase(registration.handle);
+		}
+		m_callbacks.Remove(registration.handle, registration.generation);
+		WdfObjectDelete(registration.handle);
+	}
+	m_Monitors.erase(inserted.first);
+	stringstream error;
+	error << (failedArrival ? "Failed to report monitor arrival" : "Failed to create monitor")
+	      << " (index " << index << ", status 0x" << hex << status << ")";
+	VDD_LOG_ERROR(error.str().c_str());
+	return nullptr;
 }
 
 bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	std::unique_lock<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	auto monIt = m_Monitors.find(index);
-	if (monIt == m_Monitors.end() || monIt->second == nullptr)
+	if (monIt == m_Monitors.end())
 	{
-		VDD_LOG_WARNING_STREAM("Monitor handle for index " << index << " is already null or not found");
 		m_MonitorCreationParams.erase(index);
 		m_MonitorDescriptionModes.erase(index);
 		m_PendingMonitorModeRecreation.erase(index);
 		return true;
 	}
 
-	IDDCX_MONITOR hMonitor = monIt->second;
-
-	VDD_LOG_DEBUG_STREAM("Destroying monitor (Index: " << index << ")");
-
+	// The recursive mutex permits an inline callback from IddCx. Close
+	// admission before stopping any worker, and roll it back on failure.
+	auto &registration = monIt->second;
+	if (!registration.arrived)
+		return false;
+	registration.arrived = false;
+	const auto hMonitor = registration.handle;
+	bool departed = false;
 	try
 	{
-		// Join processors whose bounded stop expired in an earlier callback and
-		// have exited since. Without blocking: a worker for another monitor that
-		// is still busy must not delay this monitor's destruction.
-		ReapRetiredProcessors(0);
-
-		// Nothing may call into IddCx for this monitor once it departs, so its
-		// worker must be gone before IddCxMonitorDeparture. A worker can only be
-		// stuck behind an IddCx callback for this monitor, and that callback
-		// needs m_monitorsMutex, which this thread holds. Waiting without a bound
-		// would therefore deadlock both; give up instead and keep the monitor for
-		// a later retry, like a failed departure below.
-		if (!WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs) ||
-		    !RetireProcessor(DetachProcessorLocked(hMonitor), hMonitor, DestroyJoinTimeoutMs))
-		{
-			VDD_LOG_ERROR_STREAM("Swap-chain worker for monitor index " << index
-			                     << " is still stopping; retaining monitor for a later retry");
-			return false;
-		}
-
-		// Quiesce resources that can reference the monitor before asking IddCx
-		// to destroy it. Persistent bookkeeping is retained until departure
-		// succeeds so a failed attempt remains retryable.
-		{
-			auto meIt = m_MouseEvents.find(hMonitor);
-			if (meIt != m_MouseEvents.end())
-			{
-				if (meIt->second != nullptr)
-				{
-					VDD_LOG_DEBUG("Cleaning up hardware cursor event handle");
-					CloseHandle(meIt->second);
-				}
-				m_MouseEvents.erase(meIt);
-				VDD_LOG_DEBUG("Hardware cursor event handle cleaned up");
-			}
-		}
-
-		// The swap-chain worker was joined above, so nothing still holds the
-		// monitor; a departure that fails anyway is retried below.
-		NTSTATUS Status = STATUS_UNSUCCESSFUL;
-		{
-			VDD_LOG_DEBUG("Reporting monitor departure to system");
-			int retryCount = 0;
-			const int maxRetries = 3;
-
-			while (retryCount < maxRetries)
-			{
-				Status = IddCxMonitorDeparture(hMonitor);
-				if (NT_SUCCESS(Status))
-				{
-					VDD_LOG_DEBUG("Successfully reported monitor departure");
-					break;
-				}
-
-				retryCount++;
-				VDD_LOG_WARNING_STREAM("Failed to report monitor departure attempt " << retryCount
-				                       << "/" << maxRetries << ". Status: 0x" << hex << Status);
-
-				if (retryCount < maxRetries)
-				{
-					Sleep(100);
-				}
-			}
-		}
-
-		if (!NT_SUCCESS(Status))
-		{
-			// Keep the monitor registered so a later request can retry departure.
-			// An arrived IDDCX_MONITOR must not be deleted directly.
-			VDD_LOG_ERROR("All monitor departure attempts failed; retaining monitor for a later retry");
-			return false;
-		}
-	}
-	catch (const exception &e)
-	{
-		VDD_LOG_ERROR_STREAM("Exception during monitor destruction (Index: " << index
-		                     << "); retaining monitor for a later retry: " << e.what());
-		return false;
+		// Detach while callbacks are excluded. The lifecycle mutex pins this
+		// registration, but callbacks on other monitors can now proceed.
+		auto worker = DetachProcessorLocked(hMonitor);
+		m_DepartingGeneration.store(registration.generation);
+		lock.unlock();
+		if (RetireProcessor(std::move(worker), hMonitor, DestroyJoinTimeoutMs) &&
+		    WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs))
+			departed = DepartMonitor(index, hMonitor);
 	}
 	catch (...)
 	{
-		VDD_LOG_ERROR("Unknown exception during monitor destruction; retaining monitor for a later retry");
+		VDD_LOG_ERROR("Exception while stopping a monitor");
+	}
+	if (!lock.owns_lock())
+		lock.lock();
+	m_DepartingGeneration.store(0);
+	if (!departed)
+	{
+		registration.arrived = true;
+		registration.retryDeparture = true;
+		VDD_LOG_WARNING_STREAM("Monitor " << index << " departure incomplete; retaining monitor for a later retry");
 		return false;
 	}
+	// From this point no cleanup failure can make the old handle live again.
+	m_callbacks.Remove(hMonitor, registration.generation);
+	{
+		lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
+		s_TargetModes.erase(hMonitor);
+		if (IsIndependentIndexLocked(index) && !registration.edid.empty())
+		{
+			s_DescriptionModes.erase(registration.edid);
+		}
+	}
+	m_Monitors.erase(monIt);
+	ReleaseCursorEventLocked(hMonitor, true);
+	CleanupDepartedMonitorLocked(index, hMonitor);
+	return true;
+}
 
+bool IndirectDeviceContext::DepartMonitor(unsigned int index, IDDCX_MONITOR hMonitor)
+{
+	constexpr int maxRetries = 3;
+	for (int attempt = 1; attempt <= maxRetries; ++attempt)
+	{
+		const NTSTATUS status = IddCxMonitorDeparture(hMonitor);
+		if (NT_SUCCESS(status))
+			return true;
+
+		stringstream errorStream;
+		errorStream << "Monitor " << index << " departure failed on attempt " << attempt
+		            << "/" << maxRetries << ". Status: 0x" << hex << status;
+		VDD_LOG_WARNING(errorStream.str().c_str());
+		if (attempt < maxRetries)
+			Sleep(100);
+	}
+	return false;
+}
+
+void IndirectDeviceContext::CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor)
+{
 	// IddCxMonitorDeparture has destroyed the IDDCX_MONITOR. It is now safe to
 	// discard all bookkeeping keyed by the former handle.
 	{
@@ -414,43 +428,18 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 	m_CommittedTargetModes.erase(hMonitor);
 	m_CommittedTargetHdrStates.erase(hMonitor);
 
-	{
-		auto independentIt = m_IndependentDisplays.find(index);
-		lock_guard<mutex> modeLock(s_MonitorModeMapMutex);
-		s_TargetModes.erase(hMonitor);
-		if (independentIt != m_IndependentDisplays.end() && !independentIt->second.edid.empty())
-		{
-			// Independent displays publish a per-EDID description mode table; drop it
-			// when the monitor departs. The persistent m_IndependentDisplays record
-			// itself is kept until an explicit DELETE.
-			s_DescriptionModes.erase(independentIt->second.edid);
-		}
-	}
-
-	{
-		auto guidIt = m_MonitorGuids.find(index);
-		if (guidIt != m_MonitorGuids.end())
-		{
-			lock_guard<mutex> edidLock(s_EdidMapMutex);
-			s_ClientGuidEdidMap.erase(guidIt->second);
-			m_MonitorGuids.erase(guidIt);
-			VDD_LOG_DEBUG("Cleaned up EDID cache for monitor client GUID");
-		}
-	}
-
-	m_Monitors.erase(monIt);
 	m_MonitorCreationParams.erase(index);
 	m_MonitorDescriptionModes.erase(index);
 	m_PendingMonitorModeRecreation.erase(index);
 	VDD_LOG_INFO_STREAM("Monitor departed successfully (Index: " << index << ")");
-	return true;
 }
 
-void IndirectDeviceContext::DestroyAllMonitors()
+bool IndirectDeviceContext::DestroyAllMonitors()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	VDD_LOG_INFO("Destroying all monitors.");
+	bool allDestroyed = true;
 	vector<unsigned int> indices;
 	for (const auto &pair : m_Monitors)
 	{
@@ -466,12 +455,14 @@ void IndirectDeviceContext::DestroyAllMonitors()
 	}
 	for (unsigned int idx : indices)
 	{
-		DestroyMonitor(idx);
+		if (!DestroyMonitor(idx))
+			allDestroyed = false;
 		if (!m_Monitors.empty())
 		{
 			Sleep(50);
 		}
 	}
+	return allDestroyed;
 }
 
 bool IndirectDeviceContext::IsIndependentIndexLocked(unsigned int index) const
@@ -481,23 +472,26 @@ bool IndirectDeviceContext::IsIndependentIndexLocked(unsigned int index) const
 
 void IndirectDeviceContext::DestroySunshineVddMonitors()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	VDD_LOG_INFO("Destroying Sunshine upstream VDD monitors (independent displays are left untouched).");
 	vector<unsigned int> indices;
-	for (const auto &pair : m_Monitors)
 	{
-		if (!IsIndependentIndexLocked(pair.first))
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+		for (const auto &pair : m_Monitors)
 		{
-			indices.push_back(pair.first);
+			if (!IsIndependentIndexLocked(pair.first))
+			{
+				indices.push_back(pair.first);
+			}
 		}
-	}
-	// Also cancel retries for Sunshine upstream VDD monitors whose previous creation failed.
-	for (const auto &pair : m_MonitorCreationParams)
-	{
-		if (!IsIndependentIndexLocked(pair.first) && m_Monitors.count(pair.first) == 0)
+		// Also cancel retries for Sunshine upstream VDD monitors whose previous creation failed.
+		for (const auto &pair : m_MonitorCreationParams)
 		{
-			indices.push_back(pair.first);
+			if (!IsIndependentIndexLocked(pair.first) && m_Monitors.count(pair.first) == 0)
+			{
+				indices.push_back(pair.first);
+			}
 		}
 	}
 	for (unsigned int idx : indices)
@@ -509,7 +503,7 @@ void IndirectDeviceContext::DestroySunshineVddMonitors()
 
 int IndirectDeviceContext::AllocateSunshineVddIndex() const
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 	// Sunshine upstream VDD monitors prefer index 0 and skip independent or occupied indices.
 	for (unsigned int i = 0; i < VDD_DISPLAY_CAPACITY; ++i)
 	{
@@ -532,27 +526,37 @@ int IndirectDeviceContext::AllocateSunshineVddIndex() const
 
 std::size_t IndirectDeviceContext::RestoreIndependentDisplays()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
-	if (!m_AdapterInitialized || m_Adapter == nullptr)
+	bool adapterReady = false;
+	std::size_t restored = 0;
+	std::vector<unsigned int> pending;
 	{
-		VDD_LOG_WARNING_STREAM("RestoreIndependentDisplays: adapter not initialized; keeping "
-		                       << m_IndependentDisplays.size() << " independent display record(s) for a later retry");
-		return 0;
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+		adapterReady = m_AdapterInitialized && m_Adapter != nullptr;
+		if (!adapterReady)
+		{
+			VDD_LOG_WARNING_STREAM("RestoreIndependentDisplays: adapter not initialized; keeping "
+			                       << m_IndependentDisplays.size() << " independent display record(s) for a later retry");
+			return 0;
+		}
+		for (const auto &pair : m_IndependentDisplays)
+		{
+			if (m_Monitors.count(pair.first) != 0)
+			{
+				++restored;
+			}
+			else
+			{
+				pending.push_back(pair.first);
+			}
+		}
 	}
 
-	std::size_t restored = 0;
-	for (const auto &pair : m_IndependentDisplays)
+	for (unsigned int index : pending)
 	{
-		const unsigned int index = pair.first;
-		if (m_Monitors.count(index) != 0)
-		{
-			++restored;
-			continue;
-		}
 		VDD_LOG_INFO_STREAM("RestoreIndependentDisplays: creating independent display index=" << index);
-		CreateMonitor(index);
-		if (m_Monitors.count(index) != 0)
+		if (CreateMonitor(index))
 		{
 			++restored;
 		}
@@ -569,10 +573,11 @@ std::size_t IndirectDeviceContext::RestoreIndependentDisplays()
 
 NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, const IndependentDisplayConfig &config, VDD_DISPLAY_RESPONSE &response)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	auto fillResponse = [&](const GUID &guid)
 	{
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 		response = {};
 		response.Size = sizeof(VDD_DISPLAY_RESPONSE);
 		response.Reserved = 0;
@@ -580,7 +585,7 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 		response.ActiveMask = 0;
 		for (const auto &pair : m_Monitors)
 		{
-			if (pair.second != nullptr && pair.first < VDD_DISPLAY_CAPACITY)
+			if (pair.second.handle != nullptr && pair.second.arrived && pair.first < VDD_DISPLAY_CAPACITY)
 			{
 				response.ActiveMask |= (1u << pair.first);
 			}
@@ -619,105 +624,109 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 
 	case VDD_DISPLAY_CREATE:
 	{
-		if (!m_AdapterInitialized || m_Adapter == nullptr)
 		{
-			VDD_LOG_WARNING("Independent display CREATE: adapter not initialized");
-			return STATUS_DEVICE_NOT_READY;
-		}
-		if (m_IndependentDisplayIndex.find(config.guid) != m_IndependentDisplayIndex.end())
-		{
-			VDD_LOG_WARNING("Independent display CREATE: GUID already exists");
-			return STATUS_OBJECT_NAME_COLLISION;
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			if (!m_AdapterInitialized || m_Adapter == nullptr)
+			{
+				VDD_LOG_WARNING("Independent display CREATE: adapter not initialized");
+				return STATUS_DEVICE_NOT_READY;
+			}
+			if (m_IndependentDisplayIndex.find(config.guid) != m_IndependentDisplayIndex.end())
+			{
+				VDD_LOG_WARNING("Independent display CREATE: GUID already exists");
+				return STATUS_OBJECT_NAME_COLLISION;
+			}
 		}
 
 		unsigned int index = VDD_DISPLAY_CAPACITY;
-		for (unsigned int candidate = 1; candidate < VDD_DISPLAY_CAPACITY; ++candidate)
 		{
-			if (m_IndependentDisplays.count(candidate) != 0 ||
-			    m_Monitors.count(candidate) != 0 ||
-			    m_MonitorCreationParams.count(candidate) != 0)
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			for (unsigned int candidate = 1; candidate < VDD_DISPLAY_CAPACITY; ++candidate)
 			{
-				continue;
+				if (m_IndependentDisplays.count(candidate) != 0 ||
+				    m_Monitors.count(candidate) != 0 ||
+				    m_MonitorCreationParams.count(candidate) != 0)
+				{
+					continue;
+				}
+				index = candidate;
+				break;
 			}
-			index = candidate;
-			break;
-		}
-		if (index >= VDD_DISPLAY_CAPACITY)
-		{
-			VDD_LOG_ERROR("Independent display CREATE: no free independent display index in 1..15");
-			return STATUS_INSUFFICIENT_RESOURCES;
+			if (index >= VDD_DISPLAY_CAPACITY)
+			{
+				VDD_LOG_ERROR("Independent display CREATE: no free independent display index in 1..15");
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+
+			IndependentDisplayConfig record = config;
+			if (record.name.empty())
+			{
+				record.name = L"Display " + std::to_wstring(index);
+			}
+			record.edid = BuildIndependentDisplayEdid(record.name, record.guid, record.physicalWidthCm, record.physicalHeightCm);
+			m_IndependentDisplays[index] = record;
+			m_IndependentDisplayIndex[record.guid] = index;
+			VDD_LOG_INFO_STREAM("Independent display CREATE: index=" << index << " name=" << WStringToString(record.name)
+			                    << " modes=" << record.modes.size());
 		}
 
-		IndependentDisplayConfig record = config;
-		if (record.name.empty())
+		if (!CreateMonitor(index))
 		{
-			record.name = L"Display " + std::to_wstring(index);
-		}
-		record.edid = BuildIndependentDisplayEdid(record.name, record.guid, record.physicalWidthCm, record.physicalHeightCm);
-
-		m_IndependentDisplays[index] = record;
-		m_IndependentDisplayIndex[record.guid] = index;
-		VDD_LOG_INFO_STREAM("Independent display CREATE: index=" << index << " name=" << WStringToString(record.name)
-		                    << " modes=" << record.modes.size());
-
-		CreateMonitor(index);
-		if (m_Monitors.count(index) == 0)
-		{
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 			VDD_LOG_ERROR_STREAM("Independent display CREATE: failed to create monitor index=" << index << "; rolling back");
-			m_IndependentDisplayIndex.erase(record.guid);
+			m_IndependentDisplayIndex.erase(config.guid);
 			m_IndependentDisplays.erase(index);
 			fillResponse(config.guid);
 			return STATUS_UNSUCCESSFUL;
 		}
-		fillResponse(record.guid);
+		fillResponse(config.guid);
 		return STATUS_SUCCESS;
 	}
 
 	case VDD_DISPLAY_CONFIGURE:
 	{
-		if (!m_AdapterInitialized || m_Adapter == nullptr)
+		IndependentDisplayConfig previous;
+		unsigned int index = 0;
+		bool wasLive = false;
 		{
-			VDD_LOG_WARNING("Independent display CONFIGURE: adapter not initialized");
-			return STATUS_DEVICE_NOT_READY;
-		}
-		auto guidIt = m_IndependentDisplayIndex.find(config.guid);
-		if (guidIt == m_IndependentDisplayIndex.end())
-		{
-			return STATUS_OBJECT_NAME_NOT_FOUND;
-		}
-		const unsigned int index = guidIt->second;
-		auto recordIt = m_IndependentDisplays.find(index);
-		if (recordIt == m_IndependentDisplays.end())
-		{
-			return STATUS_OBJECT_NAME_NOT_FOUND;
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			if (!m_AdapterInitialized || m_Adapter == nullptr)
+			{
+				VDD_LOG_WARNING("Independent display CONFIGURE: adapter not initialized");
+				return STATUS_DEVICE_NOT_READY;
+			}
+			auto guidIt = m_IndependentDisplayIndex.find(config.guid);
+			if (guidIt == m_IndependentDisplayIndex.end())
+			{
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+			index = guidIt->second;
+			auto recordIt = m_IndependentDisplays.find(index);
+			if (recordIt == m_IndependentDisplays.end())
+			{
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+			previous = recordIt->second;
+			IndependentDisplayConfig updated = previous;
+			updated.name = config.name.empty() ? (L"Display " + std::to_wstring(index)) : config.name;
+			updated.modes = config.modes;
+			updated.physicalWidthCm = config.physicalWidthCm;
+			updated.physicalHeightCm = config.physicalHeightCm;
+			updated.edid = BuildIndependentDisplayEdid(updated.name, updated.guid, updated.physicalWidthCm, updated.physicalHeightCm);
+			recordIt->second = updated;
+			wasLive = m_Monitors.count(index) != 0 || m_MonitorCreationParams.count(index) != 0;
+			VDD_LOG_INFO_STREAM("Independent display CONFIGURE: index=" << index << " name=" << WStringToString(updated.name)
+			                    << " modes=" << updated.modes.size());
 		}
 
-		const IndependentDisplayConfig previous = recordIt->second;
-		IndependentDisplayConfig updated = previous;
-		updated.name = config.name.empty() ? (L"Display " + std::to_wstring(index)) : config.name;
-		updated.modes = config.modes;
-		updated.physicalWidthCm = config.physicalWidthCm;
-		updated.physicalHeightCm = config.physicalHeightCm;
-		updated.edid = BuildIndependentDisplayEdid(updated.name, updated.guid, updated.physicalWidthCm, updated.physicalHeightCm);
-		recordIt->second = updated;
-		VDD_LOG_INFO_STREAM("Independent display CONFIGURE: index=" << index << " name=" << WStringToString(updated.name)
-		                    << " modes=" << updated.modes.size());
-
-		bool configured = false;
-		if (m_Monitors.count(index) != 0 || m_MonitorCreationParams.count(index) != 0)
-		{
-			configured = RecreateMonitor(index);
-		}
-		else
-		{
-			CreateMonitor(index);
-			configured = m_Monitors.count(index) != 0;
-		}
+		bool configured = wasLive ? RecreateMonitor(index) : CreateMonitor(index);
 		if (!configured)
 		{
-			if (m_Monitors.count(index) != 0)
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			auto recordIt = m_IndependentDisplays.find(index);
+			if (recordIt != m_IndependentDisplays.end() && m_Monitors.count(index) != 0)
 			{
-				// The old monitor is still live (departure failed); keep its
+				// The live monitor still shows the previous configuration; keep its
 				// record consistent with what Windows is still showing.
 				recordIt->second = previous;
 			}
@@ -730,13 +739,22 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 
 	case VDD_DISPLAY_DELETE:
 	{
-		auto guidIt = m_IndependentDisplayIndex.find(config.guid);
-		if (guidIt == m_IndependentDisplayIndex.end())
+		unsigned int index = 0;
 		{
-			return STATUS_OBJECT_NAME_NOT_FOUND;
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			auto guidIt = m_IndependentDisplayIndex.find(config.guid);
+			if (guidIt == m_IndependentDisplayIndex.end())
+			{
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			}
+			index = guidIt->second;
 		}
-		const unsigned int index = guidIt->second;
-		if (m_Monitors.count(index) != 0)
+		bool live = false;
+		{
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			live = m_Monitors.count(index) != 0;
+		}
+		if (live)
 		{
 			if (!DestroyMonitor(index))
 			{
@@ -746,12 +764,15 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 				return STATUS_UNSUCCESSFUL;
 			}
 		}
-		m_MonitorCreationParams.erase(index);
-		m_MonitorDescriptionModes.erase(index);
-		m_PendingMonitorModeRecreation.erase(index);
-		m_IndependentDisplayIndex.erase(guidIt);
-		m_IndependentDisplays.erase(index);
-		VDD_LOG_INFO_STREAM("Independent display DELETE: removed index=" << index);
+		{
+			std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+			m_MonitorCreationParams.erase(index);
+			m_MonitorDescriptionModes.erase(index);
+			m_PendingMonitorModeRecreation.erase(index);
+			m_IndependentDisplayIndex.erase(config.guid);
+			m_IndependentDisplays.erase(index);
+			VDD_LOG_INFO_STREAM("Independent display DELETE: removed index=" << index);
+		}
 		fillResponse(config.guid);
 		return STATUS_SUCCESS;
 	}
@@ -763,7 +784,7 @@ NTSTATUS IndirectDeviceContext::HandleDisplayControlRequest(UINT32 operation, co
 
 IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	vector<unsigned int> monitorIndices;
 	monitorIndices.reserve(m_MonitorCreationParams.size());
@@ -771,8 +792,7 @@ IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAl
 	{
 		monitorIndices.push_back(pair.first);
 	}
-	// Independent display records whose monitor is not live (e.g. an earlier creation
-	// failed) are recreated too; RecreateMonitor covers live Sunshine VDD + independent displays.
+
 	vector<unsigned int> missingIndependent;
 	for (const auto &pair : m_IndependentDisplays)
 	{
@@ -792,8 +812,7 @@ IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAl
 	}
 	for (unsigned int index : missingIndependent)
 	{
-		CreateMonitor(index);
-		if (m_Monitors.count(index) != 0)
+		if (CreateMonitor(index))
 		{
 			++result.recreated;
 		}
@@ -806,7 +825,7 @@ IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAl
 
 bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	auto paramsIt = m_MonitorCreationParams.find(index);
 	if (paramsIt == m_MonitorCreationParams.end())
@@ -858,7 +877,7 @@ bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 
 bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int index, const vector<tuple<int, int, int, int>> &modes)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	if (IsIndependentIndexLocked(index))
 	{
@@ -873,7 +892,7 @@ bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int inde
 
 	auto monIt = m_Monitors.find(index);
 	auto descIt = m_MonitorDescriptionModes.find(index);
-	if (monIt == m_Monitors.end() || monIt->second == nullptr ||
+	if (monIt == m_Monitors.end() || monIt->second.handle == nullptr ||
 	    descIt == m_MonitorDescriptionModes.end() || descIt->second.empty() || modes.empty())
 	{
 		return false;
@@ -911,7 +930,7 @@ bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int inde
 	inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
 	inArgs.pTargetModes = targetModes.data();
 
-	NTSTATUS status = IddCxMonitorUpdateModes2(monIt->second, &inArgs);
+	NTSTATUS status = IddCxMonitorUpdateModes2(monIt->second.handle, &inArgs);
 	if (!NT_SUCCESS(status))
 	{
 		VDD_LOG_WARNING_STREAM("RefreshMonitorModes: in-place target-mode update failed for monitor index=" << index
@@ -939,7 +958,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 	}
 
 	int refreshed = 0;
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 	if (refreshMonitorDescription || !m_PendingMonitorModeRecreation.empty())
 	{
 		vector<unsigned int> monitorIndices;
@@ -1014,7 +1033,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 	unsigned int sunshineVddMonitorCount = 0;
 	for (const auto &pair : m_Monitors)
 	{
-		if (pair.second == nullptr || IsIndependentIndexLocked(pair.first))
+		if (pair.second.handle == nullptr || IsIndependentIndexLocked(pair.first))
 		{
 			// Independent displays own their mode list and are skipped by the
 			// Sunshine upstream VDD in-place target mode update.
@@ -1027,7 +1046,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
 		inArgs.pTargetModes = targetModes.data();
 
-		NTSTATUS status = IddCxMonitorUpdateModes2(pair.second, &inArgs);
+		NTSTATUS status = IddCxMonitorUpdateModes2(pair.second.handle, &inArgs);
 		if (NT_SUCCESS(status))
 		{
 			++refreshed;

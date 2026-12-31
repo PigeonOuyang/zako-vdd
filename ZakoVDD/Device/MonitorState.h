@@ -41,14 +41,12 @@ struct MonitorHdrSettings
 	float maxFALL;
 };
 
-extern std::map<GUID, std::vector<BYTE>, GuidComparator> s_ClientGuidEdidMap;
-extern std::mutex s_EdidMapMutex;
-
 extern std::map<IDDCX_MONITOR, MonitorHdrSettings> s_MonitorHdrSettingsMap;
 extern std::mutex s_HdrSettingsMutex;
 
-// Per-monitor mode lists for managed monitors (never populated for legacy
-// monitors, which keep using the global monitorModes list).
+// Per-monitor mode lists for managed independent displays. Sunshine upstream VDD
+// monitors keep using the global monitorModes list and the live registration's
+// EDID on arrival.
 // s_DescriptionModes is keyed by the exact EDID bytes handed to IddCx so
 // EvtIddCxParseMonitorDescription(2) can recover the mode list of the managed
 // monitor being parsed. s_TargetModes is keyed by the live IDDCX_MONITOR handle

@@ -6,6 +6,9 @@
 
 #include <vdd_display_ioctl.h>
 
+#include <atomic>
+#include <MonitorCallbackQueue.h>
+#include <IdleRestart.h>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -45,12 +48,9 @@ namespace Microsoft
 				Independent = 1
 			};
 
-			// Persistent description of a independent display. Keyed by monitor index
-			// (1..15) in m_IndependentDisplays; index 0 stays reserved for the Sunshine upstream VDD monitor
-			// monitors. The record survives destroy/reload and is only removed by
-			// an explicit DELETE. The stable GUID -> index mapping also keeps the
-			// existing index-addressed frame channel (IOCTL_VDD_OPEN_FRAME_CHANNEL
-			// Index in m_IndependentDisplays maps to the VDD frame channel monitor index without an ABI change.
+			// Persistent description of an independent display. Keyed by monitor index
+			// (1..15) in m_IndependentDisplays; index 0 stays reserved for the Sunshine upstream VDD monitor.
+			// The record survives destroy/reload and is only removed by an explicit DELETE.
 			struct IndependentDisplayConfig
 			{
 				GUID guid{};
@@ -61,7 +61,7 @@ namespace Microsoft
 				float physicalHeightCm = 0.0f;
 			};
 
-			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
+			bool CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);
 
 			// Independent display control (IOCTL_VDD_DISPLAY_CONTROL). The caller has
@@ -74,25 +74,45 @@ namespace Microsoft
 			// Sunshine upstream VDD monitor (or pending Sunshine upstream VDD recreation). Returns -1 if full.
 			int AllocateSunshineVddIndex() const;
 			// Creates every persisted independent display record that is not live.
-			// Used after adapter (re)initialization; records are never dropped on
-			// failure.
+			// Used after adapter (re)initialization; records are never dropped on failure.
 			std::size_t RestoreIndependentDisplays();
 
-			void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
-			void UnassignSwapChain(IDDCX_MONITOR Monitor);
+			NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+			void UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation);
 			void CommitModes(const IDARG_IN_COMMITMODES *pInArgs);
 			void CommitModes2(const IDARG_IN_COMMITMODES2 *pInArgs);
-			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, float maxNits, float minNits, float maxFALL);
+			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, UINT64 generation);
 			NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 			                          HANDLE targetProcess,
 			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
 
-			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
-			bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
-			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
-			bool HasIndependentDisplays() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_IndependentDisplays.empty(); }
+			bool IdleRestartReserved() const { return m_IdleRestart.Reserved(); }
+			bool RequestIdleRestart(DWORD pid, VDD_IDLE_RESTART* result)
+			{
+				// IddCx owns the IOCTL callback. Never wait on a monitor operation
+				// that may need the same callback stack to make progress.
+				std::unique_lock<std::recursive_mutex> lifecycle(m_lifecycleMutex, std::try_to_lock);
+				if (!lifecycle)
+					return false;
+				if (!result)
+					return m_IdleRestart.Cancel(pid);
+				std::unique_lock<std::recursive_timed_mutex> monitors(m_monitorsMutex, std::try_to_lock);
+				if (!monitors || !m_Monitors.empty() || !m_ProcessingThreads.empty())
+					return false;
+				std::unique_lock<std::mutex> retiring(m_RetirementMutex, std::try_to_lock);
+				if (!retiring || !m_RetiringProcessors.empty())
+					return false;
+				DWORD handles = 0;
+				return GetProcessHandleCount(GetCurrentProcess(), &handles) &&
+				       m_IdleRestart.Reserve(pid, handles, GetTickCount64(), *result);
+			}
+
+			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
+			bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
+			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
+			bool HasIndependentDisplays() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_IndependentDisplays.empty(); }
 			void UnassignAllSwapChains();
-			void DestroyAllMonitors();
+			bool DestroyAllMonitors();
 			MonitorRecreationResult RecreateAllMonitors();
 
 			int RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions = false);
@@ -102,13 +122,11 @@ namespace Microsoft
 		// and EvtIddCxMonitorUnassignSwapChain and holds the monitor lock while
 		// they run (upstream Virtual-Display-Driver #531, from dump analysis). A
 		// worker blocked in WdfObjectDelete(swap chain) needs that lock to finish,
-		// so these callbacks must never wait for a worker without a bound. Assign
-		// also creates the D3D11 device, so its budget is tighter than Unassign's.
+		// so these callbacks must never wait for a worker without a bound. D3D
+		// initialization runs on the worker and is cancellable before binding.
 		static constexpr DWORD UnassignJoinTimeoutMs = 1000;
 		static constexpr DWORD AssignJoinTimeoutMs = 500;
-		// Control paths run under no IddCx watchdog, but they hold m_monitorsMutex,
-		// so their wait is bounded too: a worker can only be stuck behind an IddCx
-		// callback that itself needs this lock.
+		// The control thread releases the callback lock before draining workers.
 		static constexpr DWORD DestroyJoinTimeoutMs = 2000;
 		// Nothing notifies when a retired worker finally exits, so a wait for its
 		// retirement reaps in slices of this length instead of sleeping to its
@@ -157,14 +175,43 @@ namespace Microsoft
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
 			bool m_AdapterInitialized = false;
-			mutable std::recursive_mutex m_monitorsMutex;
 			// Persistent independent display records (index -> config, GUID -> index).
-			// Unlike m_Monitors these are NOT cleared by DestroyMonitor or by
-			// driver reload; only an explicit DELETE removes them.
+			// Unlike m_Monitors these are NOT cleared by DestroyMonitor or by driver
+			// reload; only an explicit DELETE removes them.
 			std::map<unsigned int, IndependentDisplayConfig> m_IndependentDisplays;
 			std::map<GUID, unsigned int, GuidComparator> m_IndependentDisplayIndex;
-			std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
-			std::map<unsigned int, GUID> m_MonitorGuids;
+			// A callback can outlive a departure and a new monitor at the same
+			// connector can reuse the WDF handle. Copy the generation from the
+			// monitor's WDF context at callback entry, before taking the lock.
+			struct MonitorRegistration
+			{
+				IDDCX_MONITOR handle;
+				UINT64 generation;
+				bool arrived;
+				std::vector<BYTE> edid;
+				bool retryDeparture = false;
+				UINT64 assignment = 0;
+			};
+			bool PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse);
+			using MonitorMap = std::map<unsigned int, MonitorRegistration>;
+			std::unique_lock<std::recursive_timed_mutex> LockForMonitorCallback(UINT64 generation);
+			MonitorMap::const_iterator FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const;
+			IDDCX_MONITOR CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE& create, std::vector<BYTE> edid, const std::vector<std::tuple<int, int, int, int>> *independentModes = nullptr);
+			bool DepartMonitor(unsigned int index, IDDCX_MONITOR hMonitor);
+			void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+			bool StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+
+			bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, HANDLE frame, std::unique_ptr<SwapChainProcessor> processor);
+			// Only control paths take this mutex. Lock order: lifecycle, monitors, retirement.
+			std::recursive_mutex m_lifecycleMutex;
+			vdd::IdleRestart m_IdleRestart;
+			std::mutex m_reapMutex;
+			mutable std::recursive_timed_mutex m_monitorsMutex;
+			UINT64 m_NextMonitorGeneration = 0;
+			// Destructions are serialized. Once detached, the worker belongs
+			// to DestroyMonitor and neither callback must wait for departure.
+			std::atomic<UINT64> m_DepartingGeneration{0};
+			MonitorMap m_Monitors;
 			std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams;
 			// Mode list each live monitor was created with, i.e. the monitor
 			// description Windows parsed on arrival.
@@ -189,6 +236,12 @@ namespace Microsoft
 		std::mutex m_RetirementMutex;
 		std::condition_variable m_RetirementCv;
 		std::map<IDDCX_MONITOR, unsigned int> m_RetiringProcessors;
+
+			void ApplyHdrLocked(IDDCX_MONITOR monitor, UINT64 generation);
+			bool DrainMonitorCallbacks();
+			vdd::MonitorCallbackQueue m_callbacks{this, [](void* owner) {
+				return static_cast<IndirectDeviceContext*>(owner)->DrainMonitorCallbacks();
+			}};
 
 		public:
 			static const DISPLAYCONFIG_VIDEO_SIGNAL_INFO s_KnownMonitorModes[];

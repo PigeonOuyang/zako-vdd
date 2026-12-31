@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../../Common/Include/IdleRestart.h"
 #include <objbase.h>
 #ifndef STATUS_DEVICE_NOT_READY
 #define STATUS_DEVICE_NOT_READY static_cast<LONG>(0xC00000A3u)
@@ -20,6 +21,7 @@
 #endif
 #include "../../Common/Include/vdd_display_ioctl.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <climits>
 #include <cstring>
@@ -38,6 +40,8 @@ using namespace std;
 using Mode = tuple<int,int,int,int>;
 using Modes = vector<Mode>;
 using IDDCX_MONITOR = void*;
+#include "../../Common/Include/MonitorCallbackQueue.h"
+using IDDCX_SWAPCHAIN = void*;
 using NTSTATUS = LONG;
 constexpr LONG STATUS_SUCCESS = 0;
 constexpr LONG STATUS_UNSUCCESSFUL = static_cast<LONG>(0xc0000001u);
@@ -85,9 +89,7 @@ struct IDARG_OUT_MONITORCREATE { IDDCX_MONITOR MonitorObject; };
 struct IDARG_OUT_MONITORARRIVAL { int unused; };
 struct HdrSettings { float maxNits=0,minNits=0,maxFALL=0; };
 using MonitorHdrSettings = HdrSettings;
-struct GuidLess { bool operator()(const GUID& a,const GUID& b) const { return memcmp(&a,&b,sizeof(GUID))<0; } };
-static mutex s_EdidMapMutex, s_HdrSettingsMutex;
-static map<GUID,vector<BYTE>,GuidLess> s_ClientGuidEdidMap;
+static mutex s_HdrSettingsMutex;
 static map<IDDCX_MONITOR,HdrSettings> s_MonitorHdrSettingsMap;
 using MonitorModeList = vector<tuple<int,int,int,int>>;
 static map<vector<BYTE>,MonitorModeList> s_DescriptionModes;
@@ -155,17 +157,18 @@ public:
     };
 #include "creation_params.inc"
     struct MonitorRecreationResult { size_t expected=0,recreated=0; };
+    vdd::MonitorCallbackQueue m_callbacks{this, [](void*) {return false;}};
     struct Worker {};
+    using SwapChainProcessor=Worker;
     void* m_Adapter=nullptr;
+#include "registration.inc"
+    bool ReleaseCursorEventLocked(IDDCX_MONITOR,bool retired) {return retired;}
     bool m_AdapterInitialized = true;
-    mutable recursive_mutex m_monitorsMutex;
-    map<unsigned,IDDCX_MONITOR> m_Monitors;
     map<unsigned,MonitorCreationParams> m_MonitorCreationParams;
     map<unsigned,IndependentDisplayConfig> m_IndependentDisplays;
     map<GUID,unsigned,GuidLess> m_IndependentDisplayIndex;
     map<unsigned,Modes> m_MonitorDescriptionModes;
     set<unsigned> m_PendingMonitorModeRecreation;
-    map<unsigned,GUID> m_MonitorGuids;
     map<IDDCX_MONITOR,int> m_CommittedTargetModes;
     map<IDDCX_MONITOR,bool> m_CommittedTargetHdrStates;
     map<IDDCX_MONITOR,unique_ptr<Worker>> m_ProcessingThreads;
@@ -189,23 +192,24 @@ public:
     bool UpdateTargetModesWithinDescription(unsigned index, const Modes& modes);
     bool RecreateMonitor(unsigned index);
     bool DestroyMonitor(unsigned index);
-    void DestroyAllMonitors();
+    bool DestroyAllMonitors();
     MonitorRecreationResult RecreateAllMonitors();
     void DestroySunshineVddMonitors();
     int AllocateSunshineVddIndex() const;
     size_t RestoreIndependentDisplays();
     NTSTATUS HandleDisplayControlRequest(UINT32 operation, const IndependentDisplayConfig& config, VDD_DISPLAY_RESPONSE& response);
-    void CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
+    bool IsIndependentIndexLocked(unsigned index) const;
+    bool CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
     void Seed(unsigned index,const Modes& modes) {
         auto handle = reinterpret_cast<IDDCX_MONITOR>(++nextHandle);
-        m_Monitors[index]=handle;
+        m_Monitors[index]={handle,++m_NextMonitorGeneration,true};
         handleIndex[handle]=index;
         m_MonitorCreationParams[index] = {};
         m_MonitorDescriptionModes[index] = modes;
     }
 };
 vector<BYTE> IndirectDeviceContext::s_KnownMonitorEdid(256,0);
-struct Wrapper { IndirectDeviceContext* pContext; };
+struct Wrapper { IndirectDeviceContext* pContext; UINT64 monitorGeneration; };
 static Wrapper wrapper{};
 static void* g_GlobalDevice = &wrapper;
 static Wrapper* WdfObjectGet_IndirectDeviceContextWrapper(void*) { return &wrapper; }
@@ -219,7 +223,7 @@ static void Require(bool ok,const char* message) { if(!ok) throw runtime_error(m
 static void Reset() {
     monitorModes=ABCModes;apiAvailable=true;updateStatus.clear();submittedModes.clear();handleIndex.clear();
     failCreate.clear();failDestroy.clear();failArrival.clear();throwOnCreate.clear();
-    updateCalls.clear();createCalls.clear();s_ClientGuidEdidMap.clear();s_MonitorHdrSettingsMap.clear();
+    updateCalls.clear();createCalls.clear();s_MonitorHdrSettingsMap.clear();
     s_DescriptionModes.clear();s_TargetModes.clear();
     stuckWorkers.clear();departureCalls.clear();
 }
@@ -240,47 +244,80 @@ int main() {
         try {body();++passed;cout<<"PASS "<<name<<'\n';}
         catch(const exception& ex) {++failed;cout<<"FAIL "<<name<<": "<<ex.what()<<'\n';}
     };
+    test("same_guid_monitors_own_independent_descriptions",[]{
+        IndirectDeviceContext ctx;
+        GUID client{};
+        ctx.CreateMonitor(0,&client);
+        ctx.CreateMonitor(1,&client);
+        const auto* first=ctx.m_Monitors.at(0).edid.data();
+        const auto* second=ctx.m_Monitors.at(1).edid.data();
+        Require(first && second && first!=second,"shared monitor description");
+        ctx.CreateMonitor(0,&client);
+        Require(createCalls==vector<unsigned>{0,1} && ctx.m_Monitors.at(0).edid.data()==first,"duplicate replaced live description");
+        Require(ctx.DestroyMonitor(0) && ctx.m_Monitors.at(1).edid.data()==second,"departure invalidated another description");
+        ctx.DestroyAllMonitors();
+        Require(ctx.m_Monitors.empty() && s_MonitorHdrSettingsMap.empty(),"monitor state survived teardown");
+    });
+    test("client_replacement_after_failed_departure",[]{
+        IndirectDeviceContext ctx;
+        GUID a{},b{};
+        a.Data1=1; b.Data1=2;
+        Require(ctx.CreateMonitor(0,&a,600),"initial arrival failed");
+        const auto old=ctx.m_Monitors.at(0).handle;
+        failDestroy.insert(0);
+        Require(!ctx.DestroyAllMonitors(),"failed departure reported success");
+        Require(!ctx.CreateMonitor(0,&b,1500),"silently reused old client");
+        Require(ctx.m_Monitors.at(0).handle==old && s_MonitorHdrSettingsMap.at(old).maxNits==600,"failed replacement mutated old state");
+        failDestroy.clear();
+        Require(ctx.CreateMonitor(0,&b,1500),"new client could not replace retained monitor");
+        const auto current=ctx.m_Monitors.at(0).handle;
+        Require(current!=old && ctx.m_MonitorCreationParams.at(0).clientGuid.Data1==2,"wrong identity");
+        Require(!s_MonitorHdrSettingsMap.count(old) && s_MonitorHdrSettingsMap.at(current).maxNits==1500,"wrong luminance");
+        Require(ctx.CreateMonitor(0,&b,800) && ctx.m_Monitors.at(0).handle!=current,"changed brightness reused old description");
+        const auto updated=ctx.m_Monitors.at(0).handle;
+        Require(ctx.CreateMonitor(0,&a,800) && ctx.m_Monitors.at(0).handle!=updated,"changed GUID reused old description");
+    });
     test("reuse_remove_reorder_restore",[]{
-        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
+        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;
         Command(ctx,AB);Command(ctx,{A,C,B});Command(ctx,ABCModes);
-        Require(ctx.m_Monitors.at(0)==before && createCalls.empty() && updateCalls.size()==3,"existing modes recreated monitor");
+        Require(ctx.m_Monitors.at(0).handle==before && createCalls.empty() && updateCalls.size()==3,"existing modes recreated monitor");
         Require(ctx.m_MonitorDescriptionModes.at(0)==ABCModes && submittedModes.at(0)==ABCModes,"creation description or payload changed");
     });
     test("new_or_preferred_mode_rebuilds",[]{
         for(const Modes modes:{Modes{A,D},Modes{B,A,C}}) {
-            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
+            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;
             Command(ctx,modes);
-            Require(ctx.m_Monitors.at(0)!=before && updateCalls.empty() && createCalls.size()==1,"description change did not rebuild");
+            Require(ctx.m_Monitors.at(0).handle!=before && updateCalls.empty() && createCalls.size()==1,"description change did not rebuild");
         }
     });
     test("unavailable_or_failed_update_rebuilds",[]{
         for(bool unavailable:{false,true}) {
-            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
+            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;
             apiAvailable=!unavailable;updateStatus[0]=STATUS_UNSUCCESSFUL;Command(ctx,AB);
-            Require(ctx.m_Monitors.at(0)!=before && createCalls.size()==1,"fallback failed");
+            Require(ctx.m_Monitors.at(0).handle!=before && createCalls.size()==1,"fallback failed");
         }
     });
     test("same_command_retries_failed_recreation",[]{
         for(int fault=0;fault<4;++fault) {
-            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
+            Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;
             updateStatus[0]=STATUS_UNSUCCESSFUL;
             (fault==0?failCreate:fault==1?failArrival:fault==2?failDestroy:throwOnCreate).insert(0);
             try {Command(ctx,AB);} catch(const runtime_error&) {if(fault!=3) throw;}
             Require(ctx.m_PendingMonitorModeRecreation.count(0)==1 && ctx.m_MonitorCreationParams.count(0)==1,"failure lost retry state");
             failCreate.clear();failArrival.clear();failDestroy.clear();throwOnCreate.clear();updateStatus.clear();
             createCalls.clear();updateCalls.clear();Command(ctx,AB);
-            Require(ctx.m_Monitors.at(0)!=before && createCalls==vector<unsigned>{0} && updateCalls.empty(),"same command did not finish recreation");
+            Require(ctx.m_Monitors.at(0).handle!=before && createCalls==vector<unsigned>{0} && updateCalls.empty(),"same command did not finish recreation");
             Require(ctx.m_PendingMonitorModeRecreation.empty(),"success left retry flag");
-            before=ctx.m_Monitors.at(0);createCalls.clear();Command(ctx,{A});Command(ctx,AB);
-            Require(ctx.m_Monitors.at(0)==before && createCalls.empty(),"recovery disabled later in-place updates");
+            before=ctx.m_Monitors.at(0).handle;createCalls.clear();Command(ctx,{A});Command(ctx,AB);
+            Require(ctx.m_Monitors.at(0).handle==before && createCalls.empty(),"recovery disabled later in-place updates");
         }
     });
     test("partial_retry_preserves_healthy_monitor",[]{
         for(bool available:{false,true}) {
             Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);ctx.Seed(1,ABCModes);apiAvailable=available;
-            failCreate.insert(1);Command(ctx,{A,D});auto healthy=ctx.m_Monitors.at(0);
+            failCreate.insert(1);Command(ctx,{A,D});auto healthy=ctx.m_Monitors.at(0).handle;
             failCreate.clear();createCalls.clear();Command(ctx,{A,D});
-            Require(createCalls==vector<unsigned>{1} && ctx.m_Monitors.at(0)==healthy && ctx.m_Monitors.count(1)==1,"retry disturbed healthy monitor or missed failed one");
+            Require(createCalls==vector<unsigned>{1} && ctx.m_Monitors.at(0).handle==healthy && ctx.m_Monitors.count(1)==1,"retry disturbed healthy monitor or missed failed one");
         }
     });
     test("explicit_delete_cancels_retry",[]{
@@ -299,9 +336,9 @@ int main() {
         Require(createCalls.size()==4 && ctx.m_MonitorDescriptionModes.at(0)==Modes{A,C} && ctx.m_PendingMonitorModeRecreation.empty(),"retry lost state or published obsolete modes");
     });
     test("unchanged_update_failure_retries",[]{
-        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);updateStatus[0]=STATUS_UNSUCCESSFUL;
+        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;updateStatus[0]=STATUS_UNSUCCESSFUL;
         Command(ctx,ABCModes);updateStatus.clear();Command(ctx,ABCModes);
-        Require(ctx.m_Monitors.at(0)!=before && ctx.m_PendingMonitorModeRecreation.empty(),"unchanged-list failure did not retry");
+        Require(ctx.m_Monitors.at(0).handle!=before && ctx.m_PendingMonitorModeRecreation.empty(),"unchanged-list failure did not retry");
     });
     test("forced_refresh_rebuilds",[]{
         IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);wrapper.pContext=&ctx;
@@ -309,9 +346,9 @@ int main() {
         Require(updateCalls.empty() && createCalls.size()==1,"forced refresh reused monitor");
     });
     test("worker_still_stopping_retains_monitor",[]{
-        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto handle=ctx.m_Monitors.at(0);
+        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto handle=ctx.m_Monitors.at(0).handle;
         stuckWorkers.insert(handle);
-        Require(!ctx.DestroyMonitor(0) && ctx.m_Monitors.at(0)==handle && departureCalls.empty(),"departed while worker still stopping");
+        Require(!ctx.DestroyMonitor(0) && ctx.m_Monitors.at(0).handle==handle && departureCalls.empty(),"departed while worker still stopping");
         stuckWorkers.clear();
         Require(ctx.DestroyMonitor(0) && ctx.m_Monitors.count(0)==0 && departureCalls==vector<unsigned>{0},"retry after worker exit did not depart");
     });
