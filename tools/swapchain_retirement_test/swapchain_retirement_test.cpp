@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,10 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
 #include "hdr_settings.inc"
 static mutex s_HdrSettingsMutex;
 static map<IDDCX_MONITOR,MonitorHdrSettings> s_MonitorHdrSettingsMap;
+using MonitorModeList = vector<tuple<int,int,int,int>>;
+static mutex s_MonitorModeMapMutex;
+static map<vector<BYTE>,MonitorModeList> s_DescriptionModes;
+static map<IDDCX_MONITOR,MonitorModeList> s_TargetModes;
 
 // Execute the production launch, cancellation and WDF ownership paths.
 // Gates model a slow D3D init, an in-flight frame, and slow WDF cleanup.
@@ -216,6 +221,7 @@ public:
     DWORD AssignJoinTimeoutMs = 20; // Success cases override only the callback deadline.
     static constexpr DWORD DestroyJoinTimeoutMs = 60;
     static constexpr DWORD RetirementReapSliceMs = 5;
+    enum class MonitorOwner { SunshineVdd = 0, Independent = 1 };
     void* m_Adapter=nullptr;
     #include "params.inc"
     map<unsigned,MonitorCreationParams> m_MonitorCreationParams;
@@ -223,6 +229,10 @@ public:
     // Signalled by the test-only checkpoint in the extracted lock loop.
     Event callbackBlocked{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
     #include "registration.inc"
+    map<unsigned,char> m_IndependentDisplays;
+    bool IsIndependentIndexLocked(unsigned int index) const {
+        return m_IndependentDisplays.find(index) != m_IndependentDisplays.end();
+    }
     #include "idle.inc"
     function<bool(unsigned,IDDCX_MONITOR)> onDeparture;
     vector<unsigned> started;
