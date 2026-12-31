@@ -3,6 +3,22 @@
 #define NOMINMAX
 #include <windows.h>
 #include <objbase.h>
+#ifndef STATUS_DEVICE_NOT_READY
+#define STATUS_DEVICE_NOT_READY static_cast<LONG>(0xC00000A3u)
+#endif
+#ifndef STATUS_OBJECT_NAME_COLLISION
+#define STATUS_OBJECT_NAME_COLLISION static_cast<LONG>(0xC0000035u)
+#endif
+#ifndef STATUS_OBJECT_NAME_NOT_FOUND
+#define STATUS_OBJECT_NAME_NOT_FOUND static_cast<LONG>(0xC0000034u)
+#endif
+#ifndef STATUS_INSUFFICIENT_RESOURCES
+#define STATUS_INSUFFICIENT_RESOURCES static_cast<LONG>(0xC000009Au)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER static_cast<LONG>(0xC000000Du)
+#endif
+#include "../../Common/Include/vdd_display_ioctl.h"
 #include <algorithm>
 #include <cstdint>
 #include <climits>
@@ -73,7 +89,18 @@ struct GuidLess { bool operator()(const GUID& a,const GUID& b) const { return me
 static mutex s_EdidMapMutex, s_HdrSettingsMutex;
 static map<GUID,vector<BYTE>,GuidLess> s_ClientGuidEdidMap;
 static map<IDDCX_MONITOR,HdrSettings> s_MonitorHdrSettingsMap;
+using MonitorModeList = vector<tuple<int,int,int,int>>;
+static map<vector<BYTE>,MonitorModeList> s_DescriptionModes;
+static map<IDDCX_MONITOR,MonitorModeList> s_TargetModes;
+static mutex s_MonitorModeMapMutex;
 namespace VddEdid { static bool UseDefaultLuminanceIfInvalid(float&,float&,float&) { return false; } }
+static vector<BYTE> BuildIndependentDisplayEdid(const wstring&,const GUID&,float,float) { return vector<BYTE>(256,0); }
+static UINT32 RefreshRateFromMode(const Mode& mode) {
+    const int num = get<2>(mode);
+    const int den = get<3>(mode);
+    if (num <= 0 || den <= 0) return 0;
+    return static_cast<UINT32>((static_cast<double>(num) / static_cast<double>(den)) + 0.5);
+}
 static void ModifyEdidSerialNumber(vector<BYTE>&,const GUID&) {}
 static void UpdateEdidHdrMetadata(vector<BYTE>&,float,float,float) {}
 static void UpdateEdidFreeSyncRange(vector<BYTE>&,BYTE,BYTE) {}
@@ -117,13 +144,25 @@ static string WStringToString(const wstring& value) {
 
 class IndirectDeviceContext {
 public:
+    enum class MonitorOwner { SunshineVdd = 0, Independent = 1 };
+    struct IndependentDisplayConfig {
+        GUID guid{};
+        wstring name;
+        Modes modes;
+        vector<BYTE> edid;
+        float physicalWidthCm = 0.0f;
+        float physicalHeightCm = 0.0f;
+    };
 #include "creation_params.inc"
     struct MonitorRecreationResult { size_t expected=0,recreated=0; };
     struct Worker {};
     void* m_Adapter=nullptr;
-    recursive_mutex m_monitorsMutex;
+    bool m_AdapterInitialized = true;
+    mutable recursive_mutex m_monitorsMutex;
     map<unsigned,IDDCX_MONITOR> m_Monitors;
     map<unsigned,MonitorCreationParams> m_MonitorCreationParams;
+    map<unsigned,IndependentDisplayConfig> m_IndependentDisplays;
+    map<GUID,unsigned,GuidLess> m_IndependentDisplayIndex;
     map<unsigned,Modes> m_MonitorDescriptionModes;
     set<unsigned> m_PendingMonitorModeRecreation;
     map<unsigned,GUID> m_MonitorGuids;
@@ -152,6 +191,10 @@ public:
     bool DestroyMonitor(unsigned index);
     void DestroyAllMonitors();
     MonitorRecreationResult RecreateAllMonitors();
+    void DestroySunshineVddMonitors();
+    int AllocateSunshineVddIndex() const;
+    size_t RestoreIndependentDisplays();
+    NTSTATUS HandleDisplayControlRequest(UINT32 operation, const IndependentDisplayConfig& config, VDD_DISPLAY_RESPONSE& response);
     void CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
     void Seed(unsigned index,const Modes& modes) {
         auto handle = reinterpret_cast<IDDCX_MONITOR>(++nextHandle);
@@ -177,6 +220,7 @@ static void Reset() {
     monitorModes=ABCModes;apiAvailable=true;updateStatus.clear();submittedModes.clear();handleIndex.clear();
     failCreate.clear();failDestroy.clear();failArrival.clear();throwOnCreate.clear();
     updateCalls.clear();createCalls.clear();s_ClientGuidEdidMap.clear();s_MonitorHdrSettingsMap.clear();
+    s_DescriptionModes.clear();s_TargetModes.clear();
     stuckWorkers.clear();departureCalls.clear();
 }
 static void Command(IndirectDeviceContext& context,const Modes& modes) {
