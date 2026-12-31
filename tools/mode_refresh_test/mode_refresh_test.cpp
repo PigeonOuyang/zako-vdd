@@ -143,6 +143,17 @@ static string WStringToString(const wstring& value) {
     for (wchar_t c : value) result.push_back(c < 128 ? static_cast<char>(c) : '?');
     return result;
 }
+struct GuidLess {
+    bool operator()(const GUID& lhs, const GUID& rhs) const {
+        if (lhs.Data1 != rhs.Data1) return lhs.Data1 < rhs.Data1;
+        if (lhs.Data2 != rhs.Data2) return lhs.Data2 < rhs.Data2;
+        if (lhs.Data3 != rhs.Data3) return lhs.Data3 < rhs.Data3;
+        for (int i = 0; i < 8; ++i) {
+            if (lhs.Data4[i] != rhs.Data4[i]) return lhs.Data4[i] < rhs.Data4[i];
+        }
+        return false;
+    }
+};
 
 class IndirectDeviceContext {
 public:
@@ -198,7 +209,6 @@ public:
     int AllocateSunshineVddIndex() const;
     size_t RestoreIndependentDisplays();
     NTSTATUS HandleDisplayControlRequest(UINT32 operation, const IndependentDisplayConfig& config, VDD_DISPLAY_RESPONSE& response);
-    bool IsIndependentIndexLocked(unsigned index) const;
     bool CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
     void Seed(unsigned index,const Modes& modes) {
         auto handle = reinterpret_cast<IDDCX_MONITOR>(++nextHandle);
